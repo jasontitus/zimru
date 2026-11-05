@@ -5,21 +5,23 @@
 //! C++ class methods one-for-one so swapping out a Rust libzim binding for
 //! `zimru` should mostly require only a `use` change.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::ffi::OsString;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use lru::LruCache;
-use memmap2::{Advice, Mmap};
+use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::cluster::Cluster;
 use crate::dirent::{ArticleEntry, Dirent};
 use crate::error::{Error, Result};
-use crate::header::{Header, NO_MAIN_PAGE};
+use crate::header::{Header, HEADER_SIZE, NO_MAIN_PAGE};
 use crate::mime::MimeList;
-use crate::raw;
+use crate::source::{Backend, Source};
 
 /// Maximum redirect chain depth before bailing out.
 const MAX_REDIRECTS: usize = 16;
@@ -143,11 +145,12 @@ pub struct ClusterCacheStats {
 
 #[derive(Debug)]
 struct ArchiveCore {
-    mmap: Mmap,
+    /// The archive's logical byte stream (one or more parts, mapped or
+    /// read positionally). Its length bounds every offset taken from the
+    /// file, including the trailing cluster's extent.
+    source: Source,
     header: Header,
     mimes: MimeList,
-    /// File length, used as the upper bound when sizing the trailing cluster.
-    file_len: u64,
     cluster_cache: Mutex<ClusterByteCache>,
     /// Cached title-order listing: dirent indices sorted by (namespace, title).
     /// Prefer the modern front-article subset at `X/listing/titleOrdered/v1`;
@@ -174,31 +177,187 @@ pub struct Archive {
     core: Arc<ArchiveCore>,
 }
 
+/// Largest number of parts a split archive can have: the two-letter
+/// suffixes `aa` through `zz` (26 × 26).
+pub const MAX_SPLIT_PARTS: usize = 676;
+
 impl Archive {
-    /// Open the archive at `path` (memory mapped).
+    /// Open the archive at `path`, memory mapped.
+    ///
+    /// Equivalent to [`Archive::open_with_backend`]`(path, Backend::Mmap)`,
+    /// so split archives are recognised too: see
+    /// [`Archive::resolve_parts`] for how `path` is resolved.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let f = File::open(path.as_ref())?;
-        let mmap = unsafe { Mmap::map(&f)? };
-        Self::from_mmap(mmap)
+        Self::open_with_backend(path, Backend::Mmap)
     }
 
-    /// Construct from an already-mapped buffer (useful for tests / multi-part).
+    /// Open the archive at `path` with the chosen [`Backend`].
+    ///
+    /// `path` may name a single `.zim` file or a split archive; the part
+    /// list is worked out by [`Archive::resolve_parts`] and the parts are
+    /// opened in order and read as one logical stream (see
+    /// [`Archive::from_parts`]).
+    pub fn open_with_backend(path: impl AsRef<Path>, backend: Backend) -> Result<Self> {
+        let files = Self::resolve_parts(path.as_ref())
+            .iter()
+            .map(File::open)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Self::from_parts(files, backend)
+    }
+
+    /// Work out the files that make up the archive named by `path`.
+    ///
+    /// Split archives are a plain byte-wise split of one archive into
+    /// parts named with two-letter suffixes after `.zim`: `foo.zimaa`,
+    /// `foo.zimab`, …, `foo.zimaz`, `foo.zimba`, … up to `foo.zimzz`
+    /// (at most [`MAX_SPLIT_PARTS`]). Concatenating the parts in suffix
+    /// order yields the original archive. Resolution rules:
+    ///
+    /// * `path` ends in `.zimaa` and exists: the split set starting there
+    ///   (`.zimaa`, `.zimab`, … — discovery stops at the first missing
+    ///   suffix).
+    /// * `path` exists otherwise: just `path` (a single file — this wins
+    ///   even if `<path>aa` also exists).
+    /// * `path` does not exist, ends in `.zim`, and `<path>aa` exists:
+    ///   the split set starting at `<path>aa`.
+    /// * anything else: just `path` (so opening it reports the usual
+    ///   not-found error).
+    ///
+    /// Suffix matching is case-sensitive. Only existence is checked here;
+    /// the parts are validated when opened.
+    pub fn resolve_parts(path: impl AsRef<Path>) -> Vec<PathBuf> {
+        let path = path.as_ref();
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let exists = path.exists();
+        let stem: Option<OsString> = if exists && bytes.ends_with(b".zimaa") {
+            // Strip the trailing "aa". The cut lies just after an ASCII
+            // byte, so the remaining prefix is still a valid OsStr.
+            let prefix = &bytes[..bytes.len() - 2];
+            // SAFETY: `prefix` was obtained from `as_encoded_bytes` and is
+            // split immediately after the ASCII `m` of `.zim`.
+            Some(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(prefix) }.to_owned())
+        } else if !exists && bytes.ends_with(b".zim") {
+            let mut first = path.as_os_str().to_owned();
+            first.push("aa");
+            Path::new(&first)
+                .exists()
+                .then(|| path.as_os_str().to_owned())
+        } else {
+            None
+        };
+        let Some(stem) = stem else {
+            return vec![path.to_path_buf()];
+        };
+        let mut parts = Vec::new();
+        'outer: for a in b'a'..=b'z' {
+            for b in b'a'..=b'z' {
+                let mut name = stem.clone();
+                name.push(std::str::from_utf8(&[a, b]).unwrap());
+                let p = PathBuf::from(name);
+                if !p.exists() {
+                    break 'outer;
+                }
+                parts.push(p);
+            }
+        }
+        parts
+    }
+
+    /// Read an archive from an already-open file with the chosen
+    /// [`Backend`]. Takes ownership of `file` (on Unix it may come from a
+    /// raw descriptor via `File::from_raw_fd`); it is closed when the
+    /// last clone of the archive is dropped.
+    ///
+    /// The archive never reopens anything by path and never seeks the
+    /// handle: on Unix it only uses positional reads (`pread`). On
+    /// Windows positional reads go through `seek_read`, which reads at an
+    /// explicit offset but also moves the handle's file pointer; the
+    /// archive does not depend on that pointer, but other users of a
+    /// duplicated handle must not either.
+    pub fn from_file(file: File, backend: Backend) -> Result<Self> {
+        Self::from_parts(vec![file], backend)
+    }
+
+    /// Read a split archive from its parts, given as already-open files
+    /// in order (`.zimaa`, `.zimab`, …). The parts are presented as one
+    /// logical byte stream whose length is the sum of the part lengths;
+    /// any read may span a part boundary. A single file is just a
+    /// one-part archive.
+    ///
+    /// Ownership and seeking behave as for [`Archive::from_file`]. Fails
+    /// with an [`Error::Io`] of kind `InvalidInput` when `files` is
+    /// empty, when any part of a multi-part set is empty, or when the
+    /// summed length overflows `u64`. A missing or truncated part is not
+    /// detected here (the parts carry no framing); it surfaces as
+    /// [`Error::Truncated`] or a checksum mismatch when the affected
+    /// bytes are read.
+    pub fn from_parts(files: impl IntoIterator<Item = File>, backend: Backend) -> Result<Self> {
+        Self::from_source(Source::from_files(files.into_iter().collect(), backend)?)
+    }
+
+    /// Construct from an already-mapped buffer (useful for tests). The
+    /// resulting archive has no file handle, so
+    /// [`Archive::try_clone_part`] is unavailable.
     pub fn from_mmap(mmap: Mmap) -> Result<Self> {
-        let header = Header::parse(&mmap)?;
-        let (mimes, _end) = MimeList::parse(&mmap, header.mime_list_pos as usize)?;
-        let file_len = mmap.len() as u64;
+        Self::from_source(Source::from_mmap(mmap))
+    }
+
+    fn from_source(source: Source) -> Result<Self> {
+        let head = source.bytes(0, (HEADER_SIZE as u64).min(source.len()) as usize)?;
+        let header = Header::parse(&head)?;
+        drop(head);
+        let mimes = source.with_window(header.mime_list_pos, |buf, pos| {
+            MimeList::parse(buf, pos).map(|(mimes, _end)| mimes)
+        })?;
         Ok(Archive {
             core: Arc::new(ArchiveCore {
-                mmap,
+                source,
                 header,
                 mimes,
-                file_len,
                 cluster_cache: Mutex::new(ClusterByteCache::new(DEFAULT_CLUSTER_CACHE_MAX_BYTES)),
                 title_listing: OnceLock::new(),
                 content_counts: OnceLock::new(),
                 sorted_cluster_offsets: OnceLock::new(),
             }),
         })
+    }
+
+    /// The backend this archive reads through.
+    pub fn backend(&self) -> Backend {
+        self.core.source.backend()
+    }
+
+    /// Number of parts the archive was opened from: 1 for a single file,
+    /// more for a split archive.
+    pub fn part_count(&self) -> usize {
+        self.core.source.part_count()
+    }
+
+    /// True when the archive was opened from more than one part.
+    pub fn is_multipart(&self) -> bool {
+        self.part_count() > 1
+    }
+
+    /// Byte length of part `index`, or `None` if out of range.
+    pub fn part_size(&self, index: usize) -> Option<u64> {
+        self.core.source.part_len(index)
+    }
+
+    /// A duplicate handle (`File::try_clone`) of part `index`, e.g. to
+    /// give a search library its own descriptor together with an offset
+    /// from [`Archive::blob_direct_access_part`]. The duplicate is owned
+    /// by the caller and stays valid after the archive is dropped.
+    ///
+    /// The duplicate shares its file position with the archive's handle
+    /// (both refer to the same open file description). The archive never
+    /// relies on that position on Unix; on Windows its positional reads
+    /// move it, so read the duplicate with positional reads too, not
+    /// `seek` followed by `read`.
+    ///
+    /// Fails for an index out of range, or for an archive built with
+    /// [`Archive::from_mmap`] (which has no handle).
+    pub fn try_clone_part(&self, index: usize) -> Result<File> {
+        self.core.source.try_clone_part(index)
     }
 
     pub fn header(&self) -> &Header {
@@ -210,7 +369,9 @@ impl Archive {
     }
 
     /// Hint the OS that this archive will be scanned start-to-end.
-    /// Calls `madvise(MADV_SEQUENTIAL)` on the entire mapping, which
+    /// Calls `madvise(MADV_SEQUENTIAL)` on the entire mapping (or
+    /// `posix_fadvise(POSIX_FADV_SEQUENTIAL)` on the files when reading
+    /// with [`Backend::Pread`]), which
     /// (on Linux) doubles readahead and drops pages after they're
     /// touched, and (on macOS) enables `MADV_SEQUENTIAL`-equivalent
     /// pre-paging. Best-effort — failures are ignored.
@@ -220,7 +381,7 @@ impl Archive {
     /// `zimdump --all`). Don't call it for typical reader workloads
     /// — the default `MADV_NORMAL` is better for random access.
     pub fn advise_sequential_scan(&self) {
-        let _ = self.core.mmap.advise(Advice::Sequential);
+        self.core.source.advise_sequential();
     }
 
     /// Total number of dirents (articles + redirects + reserved).
@@ -274,33 +435,29 @@ impl Archive {
         if !self.has_checksum() {
             return Err(Error::NoChecksum);
         }
-        let offset = self.core.header.checksum_pos;
-        let pos = usize::try_from(offset).map_err(|_| Error::Truncated(offset))?;
-        let end = pos.checked_add(16).ok_or(Error::Truncated(offset))?;
-        let bytes = self
-            .core
-            .mmap
-            .get(pos..end)
-            .ok_or(Error::Truncated(offset))?;
         let mut out = [0u8; 16];
-        out.copy_from_slice(bytes);
+        self.core
+            .source
+            .read_exact_at(self.core.header.checksum_pos, &mut out)?;
         Ok(out)
     }
 
-    /// Verify the archive's MD5 checksum.
+    /// Verify the archive's MD5 checksum: the MD5 of every byte of the
+    /// logical stream before the checksum position (across all parts of
+    /// a split archive) must equal the stored checksum.
     pub fn check(&self) -> Result<bool> {
         use md5::{Digest, Md5};
-        let pos = self.core.header.checksum_pos as usize;
+        let pos = self.core.header.checksum_pos;
         if pos == 0
             || pos
                 .checked_add(16)
-                .is_none_or(|end| end > self.core.mmap.len())
+                .is_none_or(|end| end > self.core.source.len())
         {
             return Err(Error::NoChecksum);
         }
         let mut h = Md5::new();
         // Hash everything before the checksum.
-        h.update(&self.core.mmap[..pos]);
+        self.core.source.for_each_chunk(0, pos, |c| h.update(c))?;
         let computed: [u8; 16] = h.finalize().into();
         let stored = self.checksum()?;
         Ok(computed == stored)
@@ -315,7 +472,7 @@ impl Archive {
     /// path order).
     pub fn entry_by_url_index(&self, idx: u32) -> Result<Entry> {
         let off = self.url_pointer(idx)?;
-        let dirent = Dirent::parse(&self.core.mmap, off as usize)?;
+        let dirent = self.dirent_at(off)?;
         Ok(Entry {
             archive: self.clone(),
             url_index: idx,
@@ -367,7 +524,7 @@ impl Archive {
     }
 
     fn header_title_listing(&self) -> Result<Arc<[u32]>> {
-        let bytes = self.pointer_table(self.core.header.title_ptr_pos, self.entry_count(), 4)?;
+        let bytes = self.read_table(self.core.header.title_ptr_pos, self.entry_count(), 4)?;
         Ok(bytes
             .as_chunks::<4>()
             .0
@@ -443,11 +600,10 @@ impl Archive {
         Ok(hi_idx.saturating_sub(lo_idx))
     }
 
-    /// On-disk byte length of the archive (the mmapped extent). For
-    /// multipart archives this is currently the size of the part we've
-    /// opened; multipart-aware sizing is a future TODO.
+    /// Byte length of the archive's logical stream: the file size for a
+    /// single-file archive, the sum of all part sizes for a split one.
     pub fn file_len(&self) -> u64 {
-        self.core.file_len
+        self.core.source.len()
     }
 
     /// Count "articles" (mimetype starts with `text/html`) and "media"
@@ -560,8 +716,8 @@ impl Archive {
         let attempts = (n as u64).max(64);
         for _ in 0..attempts {
             let pick = (x % n as u64) as u32;
-            let off = self.url_pointer(pick)? as usize;
-            let ns_byte = raw::u8_at(&self.core.mmap, off + 3)?;
+            let off = self.url_pointer(pick)?;
+            let ns_byte = self.namespace_at(off)?;
             if ns_byte != NS_METADATA && ns_byte != NS_INDEX {
                 return self.entry_by_url_index(pick);
             }
@@ -581,7 +737,7 @@ impl Archive {
             let off = self.url_pointer(mid)?;
             // Read the namespace byte directly without parsing the rest of
             // the dirent — it's at a fixed offset (3) inside every dirent.
-            let dirent_ns = raw::u8_at(&self.core.mmap, off as usize + 3)?;
+            let dirent_ns = self.namespace_at(off)?;
             if dirent_ns < ns {
                 lo = mid + 1;
             } else {
@@ -601,16 +757,18 @@ impl Archive {
             let off = self.url_pointer(mid)?;
             // Probe with `key_at` (no allocation) — only materialize the
             // full dirent on the matched leaf.
-            let (d_ns, d_url) = Dirent::key_at(&self.core.mmap, off as usize)?;
-            let cmp = match ns.cmp(&d_ns) {
-                Ordering::Equal => url.cmp(d_url),
-                other => other,
-            };
+            let cmp = self.core.source.with_window(off, |buf, pos| {
+                let (d_ns, d_url) = Dirent::key_at(buf, pos)?;
+                Ok(match ns.cmp(&d_ns) {
+                    Ordering::Equal => url.cmp(d_url),
+                    other => other,
+                })
+            })?;
             match cmp {
                 Ordering::Less => hi = mid,
                 Ordering::Greater => lo = mid + 1,
                 Ordering::Equal => {
-                    let d = Dirent::parse(&self.core.mmap, off as usize)?;
+                    let d = self.dirent_at(off)?;
                     return Ok(Entry {
                         archive: self.clone(),
                         url_index: mid,
@@ -634,16 +792,18 @@ impl Archive {
                 let mid = lo + (hi - lo) / 2;
                 let url_idx = listing[mid];
                 let off = self.url_pointer(url_idx)?;
-                let (d_ns, d_title) = Dirent::title_key_at(&self.core.mmap, off as usize)?;
-                let cmp = match ns.cmp(&d_ns) {
-                    Ordering::Equal => title.cmp(d_title),
-                    other => other,
-                };
+                let cmp = self.core.source.with_window(off, |buf, pos| {
+                    let (d_ns, d_title) = Dirent::title_key_at(buf, pos)?;
+                    Ok(match ns.cmp(&d_ns) {
+                        Ordering::Equal => title.cmp(d_title),
+                        other => other,
+                    })
+                })?;
                 match cmp {
                     Ordering::Less => hi = mid,
                     Ordering::Greater => lo = mid + 1,
                     Ordering::Equal => {
-                        let d = Dirent::parse(&self.core.mmap, off as usize)?;
+                        let d = self.dirent_at(off)?;
                         return Ok(Entry {
                             archive: self.clone(),
                             url_index: url_idx,
@@ -662,7 +822,7 @@ impl Archive {
         }
         for i in 0..n {
             let off = self.url_pointer(i)?;
-            let d = Dirent::parse(&self.core.mmap, off as usize)?;
+            let d = self.dirent_at(off)?;
             if d.namespace() == ns && d.title() == title {
                 return Ok(Entry {
                     archive: self.clone(),
@@ -709,11 +869,13 @@ impl Archive {
             let mid = lo + (hi - lo) / 2;
             let url_idx = listing[mid];
             let off = self.url_pointer(url_idx)?;
-            let (d_ns, d_title) = Dirent::title_key_at(&self.core.mmap, off as usize)?;
-            let cmp = match d_ns.cmp(&ns) {
-                Ordering::Equal => d_title.as_bytes().cmp(key),
-                other => other,
-            };
+            let cmp = self.core.source.with_window(off, |buf, pos| {
+                let (d_ns, d_title) = Dirent::title_key_at(buf, pos)?;
+                Ok(match d_ns.cmp(&ns) {
+                    Ordering::Equal => d_title.as_bytes().cmp(key),
+                    other => other,
+                })
+            })?;
             if cmp.is_lt() {
                 lo = mid + 1;
             } else {
@@ -766,10 +928,14 @@ impl Archive {
             let Ok(off) = self.url_pointer(i) else {
                 continue;
             };
-            let Ok((_, url)) = Dirent::key_at(&self.core.mmap, off as usize) else {
+            let Ok(url) = self
+                .core
+                .source
+                .with_window(off, |buf, pos| Ok(Dirent::key_at(buf, pos)?.1.to_string()))
+            else {
                 continue;
             };
-            out.push(url.to_string());
+            out.push(url);
         }
         out
     }
@@ -944,7 +1110,8 @@ impl Archive {
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
                 let off = self.url_pointer(mid).unwrap_or(0);
-                let d = Dirent::parse(&self.core.mmap, off as usize)
+                let d = self
+                    .dirent_at(off)
                     .ok()
                     .map(|d| (d.namespace(), d.url().to_string()));
                 let cmp = match d {
@@ -1034,22 +1201,49 @@ impl Archive {
 
     // ---- internal helpers ----
 
-    fn pointer_table(&self, pos: u64, count: u32, width: usize) -> Result<&[u8]> {
-        let start = usize::try_from(pos).map_err(|_| Error::Truncated(pos))?;
-        let length = (count as usize)
-            .checked_mul(width)
-            .ok_or(Error::Truncated(pos))?;
-        let end = start.checked_add(length).ok_or(Error::Truncated(pos))?;
-        self.core.mmap.get(start..end).ok_or(Error::Truncated(pos))
+    /// Check that a pointer table of `count` entries of `width` bytes at
+    /// `pos` lies entirely inside the archive.
+    #[inline]
+    fn check_table(&self, pos: u64, count: u32, width: usize) -> Result<()> {
+        let length = (count as u64) * (width as u64);
+        match pos.checked_add(length) {
+            Some(end) if end <= self.core.source.len() => Ok(()),
+            _ => Err(Error::Truncated(pos)),
+        }
     }
 
+    /// The whole pointer table at `pos` (borrowed from the mapping when
+    /// possible).
+    fn read_table(&self, pos: u64, count: u32, width: usize) -> Result<Cow<'_, [u8]>> {
+        self.check_table(pos, count, width)?;
+        let length = (count as u64) * (width as u64);
+        let n = crate::source::to_usize(pos, length)?;
+        self.core.source.bytes(pos, n)
+    }
+
+    /// Parse the dirent at logical offset `off`.
+    #[inline]
+    fn dirent_at(&self, off: u64) -> Result<Dirent> {
+        self.core.source.with_window(off, Dirent::parse)
+    }
+
+    /// The namespace byte of the dirent at `off` — it sits at a fixed
+    /// offset (3) inside every dirent, so no full parse is needed.
+    #[inline]
+    fn namespace_at(&self, off: u64) -> Result<u8> {
+        let pos = off.checked_add(3).ok_or(Error::Truncated(off))?;
+        self.core.source.u8_at(pos)
+    }
+
+    #[inline]
     fn url_pointer(&self, idx: u32) -> Result<u64> {
         let n = self.core.header.entry_count;
         if idx >= n {
             return Err(Error::BadUrlIndex(idx, n));
         }
-        let table = self.pointer_table(self.core.header.url_ptr_pos, n, 8)?;
-        raw::u64_at(table, idx as usize * 8)
+        let pos = self.core.header.url_ptr_pos;
+        self.check_table(pos, n, 8)?;
+        self.core.source.u64_at(pos + idx as u64 * 8)
     }
 
     fn cluster_pointer(&self, idx: u32) -> Result<u64> {
@@ -1057,8 +1251,9 @@ impl Archive {
         if idx >= n {
             return Err(Error::BadClusterIndex(idx, n));
         }
-        let table = self.pointer_table(self.core.header.cluster_ptr_pos, n, 8)?;
-        raw::u64_at(table, idx as usize * 8)
+        let pos = self.core.header.cluster_ptr_pos;
+        self.check_table(pos, n, 8)?;
+        self.core.source.u64_at(pos + idx as u64 * 8)
     }
 
     /// Public access to a decoded cluster by its index. The cluster is cached
@@ -1080,14 +1275,40 @@ impl Archive {
     /// Uncompressed payloads are checked in place; compressed payloads are
     /// decoded once, without populating the archive cache.
     pub fn validate_cluster_references(&self, idx: u32, blobs: &[u32]) -> Result<()> {
-        let raw = self.cluster_raw(idx)?;
-        if crate::cluster::validate_raw_offsets(raw)? {
+        let range = self.cluster_byte_range(idx)?;
+        if let Some(raw) = self.mapped(&range) {
+            if crate::cluster::validate_raw_offsets(raw)? {
+                for &blob in blobs {
+                    crate::cluster::raw_blob_range(raw, blob)?;
+                }
+                return Ok(());
+            }
+        } else if let Some(extended) =
+            crate::cluster::uncompressed_layout(self.core.source.u8_at(range.start)?)?
+        {
+            // Positional reads: fetch just the offset table, not the
+            // (possibly multi-GB) payload behind it.
+            let body_start = range.start + 1;
+            let body_len = range.end - body_start;
+            let width = if extended { 8 } else { 4 };
+            let head = self
+                .core
+                .source
+                .bytes(body_start, (width as u64).min(body_len) as usize)?;
+            let table_len = crate::cluster::offset_table_len(&head, body_len, extended)?;
+            let table = self
+                .core
+                .source
+                .bytes(body_start, crate::source::to_usize(body_start, table_len)?)?;
+            crate::cluster::validate_offset_table(&table, body_len, extended)?;
             for &blob in blobs {
-                crate::cluster::raw_blob_range(raw, blob)?;
+                crate::cluster::blob_range_with(extended, body_len, blob, |pos| {
+                    crate::cluster::read_off(&table, pos, extended)
+                })?;
             }
             return Ok(());
         }
-        let c = Cluster::parse(raw)?;
+        let c = Cluster::parse(&self.cluster_bytes(&range)?)?;
         for &blob in blobs {
             c.blob_range(blob)?;
         }
@@ -1102,29 +1323,101 @@ impl Archive {
     /// Useful for handing fulltext/Xapian indexes (always stored
     /// uncompressed by convention) to libxapian via `Database(int fd)`
     /// + `lseek` without copying any bytes.
+    ///
+    /// `file_offset` is a position in the single underlying file, so a
+    /// split archive ([`Archive::is_multipart`]) always reports
+    /// `is_direct = false` here; use [`Archive::blob_direct_access_part`]
+    /// to learn which part holds the blob.
     pub fn blob_direct_access(&self, cluster_idx: u32, blob_idx: u32) -> Result<DirectAccess> {
-        let cluster_range = self.cluster_byte_range(cluster_idx)?;
-        // Answer straight from the on-disk bytes: the info byte gives the
-        // compression id, and for uncompressed clusters the blob-offset
-        // table is read in place from the mmap. Going through
-        // `self.cluster` here would copy (and cache) the entire payload —
-        // multi-GB for the conventionally-uncompressed Xapian index
-        // clusters — just to answer an offset/size query.
-        let raw = self.cluster_raw(cluster_idx)?;
-        match crate::cluster::raw_blob_range(raw, blob_idx)? {
-            Some(r) => Ok(DirectAccess {
+        Ok(match self.blob_location(cluster_idx, blob_idx)? {
+            Some(r) if !self.is_multipart() => DirectAccess {
                 is_direct: true,
-                // The cluster's payload starts immediately after the
-                // 1-byte info byte at the start of the on-disk cluster.
-                file_offset: cluster_range.start + 1 + r.start as u64,
-                size: (r.end - r.start) as u64,
-            }),
-            None => Ok(DirectAccess {
+                file_offset: r.start,
+                size: r.end - r.start,
+            },
+            _ => DirectAccess {
                 is_direct: false,
                 file_offset: 0,
                 size: 0,
-            }),
-        }
+            },
+        })
+    }
+
+    /// Part-aware direct-access info for a single blob: which part of the
+    /// archive holds its bytes, and where inside that part. Works for
+    /// single-file archives too (part 0, `part_offset == file_offset`).
+    ///
+    /// Returns `is_direct = false` (and zeroes) when the blob is in a
+    /// compressed cluster or when its bytes straddle two parts of a split
+    /// archive. Pair with [`Archive::try_clone_part`] to give another
+    /// library its own handle plus an absolute offset.
+    pub fn blob_direct_access_part(
+        &self,
+        cluster_idx: u32,
+        blob_idx: u32,
+    ) -> Result<PartDirectAccess> {
+        let located = self.blob_location(cluster_idx, blob_idx)?.and_then(|r| {
+            let (part, rel) = self.core.source.locate_range(r.start, r.end)?;
+            Some((r, part, rel))
+        });
+        Ok(match located {
+            Some((r, part, rel)) => PartDirectAccess {
+                is_direct: true,
+                part_index: part as u32,
+                part_offset: rel,
+                logical_offset: r.start,
+                size: r.end - r.start,
+            },
+            None => PartDirectAccess::default(),
+        })
+    }
+
+    /// Logical byte range of a blob in an uncompressed cluster, or `None`
+    /// for a compressed one. Answered straight from the stored bytes:
+    /// the info byte gives the compression id, and for uncompressed
+    /// clusters only the needed entries of the blob-offset table are
+    /// read, in place from the mapping or with positional reads. Going
+    /// through `self.cluster` here would copy (and cache) the entire
+    /// payload — multi-GB for the conventionally-uncompressed Xapian
+    /// index clusters — just to answer an offset/size query.
+    fn blob_location(
+        &self,
+        cluster_idx: u32,
+        blob_idx: u32,
+    ) -> Result<Option<std::ops::Range<u64>>> {
+        let range = self.cluster_byte_range(cluster_idx)?;
+        // The cluster's payload starts immediately after the 1-byte info
+        // byte at the start of the on-disk cluster.
+        let body_start = range.start + 1;
+        let body_len = range.end - body_start;
+        let rel = if let Some(raw) = self.mapped(&range) {
+            crate::cluster::raw_blob_range(raw, blob_idx)?.map(|r| r.start as u64..r.end as u64)
+        } else {
+            let info = self.core.source.u8_at(range.start)?;
+            match crate::cluster::uncompressed_layout(info)? {
+                None => None,
+                Some(extended) => {
+                    let width = if extended { 8 } else { 4 };
+                    Some(crate::cluster::blob_range_with(
+                        extended,
+                        body_len,
+                        blob_idx,
+                        |pos| {
+                            let p = pos as u64;
+                            if p + width as u64 > body_len {
+                                return Err(Error::Truncated(p));
+                            }
+                            let mut b = [0u8; 8];
+                            self.core
+                                .source
+                                .read_exact_at(body_start + p, &mut b[..width])?;
+                            Ok(u64::from_le_bytes(b))
+                        },
+                    )?)
+                }
+            }
+        };
+        Ok(rel.map(|r| body_start + r.start..body_start + r.end))
     }
 
     /// Absolute on-disk byte offset of cluster `idx` — the byte where
@@ -1150,19 +1443,22 @@ impl Archive {
     /// out-of-order cluster. The sorted offset list is built once per
     /// archive and shared.
     fn cluster_slice_end(&self, start: u64) -> Result<u64> {
-        let table =
-            self.pointer_table(self.core.header.cluster_ptr_pos, self.cluster_count(), 8)?;
-        let offs = self.core.sorted_cluster_offsets.get_or_init(|| {
-            let mut v: Vec<u64> = table
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .copied()
-                .map(u64::from_le_bytes)
-                .collect();
-            v.sort_unstable();
-            v
-        });
+        let offs = match self.core.sorted_cluster_offsets.get() {
+            Some(offs) => offs,
+            None => {
+                let table =
+                    self.read_table(self.core.header.cluster_ptr_pos, self.cluster_count(), 8)?;
+                let mut v: Vec<u64> = table
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u64::from_le_bytes)
+                    .collect();
+                v.sort_unstable();
+                self.core.sorted_cluster_offsets.get_or_init(|| v)
+            }
+        };
         let i = offs.partition_point(|&o| o <= start);
         let boundary = self.cluster_region_boundary_after(start);
         Ok(offs
@@ -1175,10 +1471,11 @@ impl Archive {
     /// the end bound for the cluster that is last in file order.
     fn cluster_region_boundary_after(&self, start: u64) -> u64 {
         let h = &self.core.header;
+        let file_len = self.core.source.len();
         let eof = if h.has_checksum() {
-            h.checksum_pos.min(self.core.file_len)
+            h.checksum_pos.min(file_len)
         } else {
-            self.core.file_len
+            file_len
         };
         [h.url_ptr_pos, h.title_ptr_pos, h.cluster_ptr_pos, eof]
             .into_iter()
@@ -1193,31 +1490,46 @@ impl Archive {
     pub fn cluster_byte_range(&self, idx: u32) -> Result<std::ops::Range<u64>> {
         let start = self.cluster_pointer(idx)?;
         let end = self.cluster_slice_end(start)?;
-        if end <= start || end > self.core.file_len {
+        if end <= start || end > self.core.source.len() {
             return Err(Error::Truncated(end));
         }
         Ok(start..end)
     }
 
+    /// The bytes of `range` borrowed from a mapping, when they lie inside
+    /// one mapped part (`None` for positional reads or a range spanning
+    /// parts).
+    fn mapped(&self, range: &std::ops::Range<u64>) -> Option<&[u8]> {
+        let n = usize::try_from(range.end - range.start).ok()?;
+        self.core.source.slice(range.start, n)
+    }
+
+    /// Raw on-disk bytes of the cluster occupying `range` (info byte
+    /// included): borrowed from the mapping when possible, otherwise
+    /// read into a buffer.
+    fn cluster_bytes(&self, range: &std::ops::Range<u64>) -> Result<Cow<'_, [u8]>> {
+        let n = crate::source::to_usize(range.start, range.end - range.start)?;
+        self.core.source.bytes(range.start, n)
+    }
+
     /// Raw on-disk bytes of cluster `idx` (info byte included), bounded
     /// by the next cluster in file order.
-    fn cluster_raw(&self, idx: u32) -> Result<&[u8]> {
-        let range = self.cluster_byte_range(idx)?;
-        Ok(&self.core.mmap[range.start as usize..range.end as usize])
+    fn cluster_raw(&self, idx: u32) -> Result<Cow<'_, [u8]>> {
+        self.cluster_bytes(&self.cluster_byte_range(idx)?)
     }
 
     /// Decompress a cluster *without* touching the cache. Useful for parallel
     /// scans where each cluster is read exactly once and caching would only
     /// waste memory + add Mutex contention.
     pub fn cluster_uncached(&self, idx: u32) -> Result<Cluster> {
-        Cluster::parse(self.cluster_raw(idx)?)
+        Cluster::parse(&self.cluster_raw(idx)?)
     }
 
     fn load_cluster(&self, idx: u32) -> Result<Arc<Cluster>> {
         if let Some(c) = self.core.cluster_cache.lock().unwrap().get(idx) {
             return Ok(c);
         }
-        let cluster = Arc::new(Cluster::parse(self.cluster_raw(idx)?)?);
+        let cluster = Arc::new(Cluster::parse(&self.cluster_raw(idx)?)?);
         self.core
             .cluster_cache
             .lock()
@@ -1272,13 +1584,13 @@ impl Archive {
     /// file or into the middle of another structure.
     pub fn check_dirent_ptrs(&self) -> Result<bool> {
         let n = self.core.header.entry_count;
-        let file_len = self.core.file_len;
+        let file_len = self.core.source.len();
         for i in 0..n {
             let off = self.url_pointer(i)?;
             if off >= file_len {
                 return Ok(false);
             }
-            if Dirent::parse(&self.core.mmap, off as usize).is_err() {
+            if self.dirent_at(off).is_err() {
                 return Ok(false);
             }
         }
@@ -1291,19 +1603,24 @@ impl Archive {
     /// lookup on the archive.
     pub fn check_dirent_order(&self) -> Result<bool> {
         let n = self.core.header.entry_count;
-        // `key_at` borrows from the mmap, so the previous key can be held
-        // across iterations without a per-dirent String allocation.
-        let mut prev: Option<(u8, &str)> = None;
+        // The previous key is kept in a reused buffer, so the walk does
+        // not allocate per dirent on either backend.
+        let mut prev_ns: Option<u8> = None;
+        let mut prev_url = String::new();
         for i in 0..n {
             let off = self.url_pointer(i)?;
-            let (ns, url) = Dirent::key_at(&self.core.mmap, off as usize)?;
-            if let Some((prev_ns, prev_url)) = prev {
-                let cmp = prev_ns.cmp(&ns).then_with(|| prev_url.cmp(url));
-                if cmp.is_gt() {
-                    return Ok(false);
-                }
+            let ordered = self.core.source.with_window(off, |buf, pos| {
+                let (ns, url) = Dirent::key_at(buf, pos)?;
+                let ordered = prev_ns
+                    .is_none_or(|p| p.cmp(&ns).then_with(|| prev_url.as_str().cmp(url)).is_le());
+                prev_ns = Some(ns);
+                prev_url.clear();
+                prev_url.push_str(url);
+                Ok(ordered)
+            })?;
+            if !ordered {
+                return Ok(false);
             }
-            prev = Some((ns, url));
         }
         Ok(true)
     }
@@ -1339,9 +1656,10 @@ impl Archive {
             return Ok(false);
         }
         // Bound allocation by the real URL table, not an unchecked header count.
-        self.pointer_table(self.core.header.url_ptr_pos, self.entry_count(), 8)?;
+        self.check_table(self.core.header.url_ptr_pos, self.entry_count(), 8)?;
         let mut seen = vec![false; self.entry_count() as usize];
-        let mut prev: Option<(u8, &str)> = None;
+        let mut prev_ns: Option<u8> = None;
+        let mut prev_title = String::new();
         for &url_idx in listing {
             let Some(seen) = seen.get_mut(url_idx as usize) else {
                 return Ok(false);
@@ -1350,11 +1668,18 @@ impl Archive {
                 return Ok(false);
             }
             let off = self.url_pointer(url_idx)?;
-            let key = Dirent::title_key_at(&self.core.mmap, off as usize)?;
-            if (subset && key.0 != NS_CONTENT_NEW) || prev.is_some_and(|prev| prev > key) {
+            let ok = self.core.source.with_window(off, |buf, pos| {
+                let (ns, title) = Dirent::title_key_at(buf, pos)?;
+                let ok = !(subset && ns != NS_CONTENT_NEW)
+                    && prev_ns.is_none_or(|p| (p, prev_title.as_str()) <= (ns, title));
+                prev_ns = Some(ns);
+                prev_title.clear();
+                prev_title.push_str(title);
+                Ok(ok)
+            })?;
+            if !ok {
                 return Ok(false);
             }
-            prev = Some(key);
         }
         Ok(true)
     }
@@ -1364,7 +1689,7 @@ impl Archive {
     /// and the trailing checksum.
     pub fn check_cluster_ptrs(&self) -> Result<bool> {
         let n = self.core.header.cluster_count;
-        let file_len = self.core.file_len;
+        let file_len = self.core.source.len();
         for i in 0..n {
             let off = self.cluster_pointer(i)?;
             // Full payload validation remains separate in `validate_cluster`.
@@ -1384,7 +1709,7 @@ impl Archive {
         let mime_count = self.core.mimes.len();
         for i in 0..n {
             let off = self.url_pointer(i)?;
-            if let Dirent::Article(a) = Dirent::parse(&self.core.mmap, off as usize)? {
+            if let Dirent::Article(a) = self.dirent_at(off)? {
                 // Reserved mimetype values 0xFFFE / 0xFFFD (linktarget,
                 // deletedentry) are out-of-list by design; treat them
                 // as legal so legacy archives that still carry them
@@ -1548,6 +1873,27 @@ impl std::fmt::Display for Entry {
     }
 }
 
+/// Where an item's bytes physically live, per part of a (possibly split)
+/// archive. Returned by [`Archive::blob_direct_access_part`]. When
+/// `is_direct` is `false` (compressed cluster, or bytes straddling two
+/// parts) every other field is zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PartDirectAccess {
+    /// `true` iff the bytes are stored uncompressed and lie entirely
+    /// inside one part, so they can be read straight from that part.
+    pub is_direct: bool,
+    /// Index of the part holding the bytes, in the order the parts were
+    /// given (`.zimaa` is 0). Always 0 for a single-file archive.
+    pub part_index: u32,
+    /// Byte offset of the item inside that part.
+    pub part_offset: u64,
+    /// Byte offset of the item in the archive's logical stream (the
+    /// concatenation of all parts).
+    pub logical_offset: u64,
+    /// Length of the item's bytes.
+    pub size: u64,
+}
+
 /// Where an item's bytes physically live in the on-disk ZIM file,
 /// returned by [`Archive::blob_direct_access`]. When `is_direct` is
 /// `false` the item is stored in a compressed cluster and must be
@@ -1697,33 +2043,13 @@ impl Item {
     /// blocks server boot but eliminates the first-search hang) or
     /// in a background thread (concurrent with other init).
     pub fn warmup(&self) -> Result<()> {
-        let direct = self
+        let Some(range) = self
             .archive
-            .blob_direct_access(self.cluster_index(), self.blob_index())?;
-        if !direct.is_direct {
+            .blob_location(self.cluster_index(), self.blob_index())?
+        else {
             return Ok(());
-        }
-        let offset = direct.file_offset as usize;
-        let size = direct.size as usize;
-        let mmap = &self.archive.core.mmap;
-        if offset.saturating_add(size) > mmap.len() {
-            return Err(Error::Truncated((offset + size) as u64));
-        }
-        // Best-effort kernel hint — async read-ahead. Errors are
-        // non-fatal: the page-touch below still forces fault-in.
-        let _ = mmap.advise_range(Advice::WillNeed, offset, size);
-        // Synchronous fault-in: one byte per page is enough to
-        // trigger the kernel to read the whole page.
-        const PAGE: usize = 4096;
-        let region = &mmap[offset..offset + size];
-        let mut acc: u64 = 0;
-        let mut i = 0;
-        while i < region.len() {
-            acc = acc.wrapping_add(region[i] as u64);
-            i += PAGE;
-        }
-        std::hint::black_box(acc);
-        Ok(())
+        };
+        self.archive.core.source.warm(range.start, range.end)
     }
 
     /// Resolve the underlying cluster (kept alive by an `Arc`) and the

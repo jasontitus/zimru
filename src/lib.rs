@@ -57,6 +57,24 @@
 //!
 //! See [`Archive`] for the full list of ergonomic methods.
 //!
+//! ## Backends, file handles and split archives
+//!
+//! [`Archive::open`] memory-maps the archive. [`Backend::Pread`] reads with
+//! positional reads instead, which suits 32-bit targets (no address space
+//! is consumed) and storage that may be truncated or disappear while open
+//! (reads fail with an error rather than faulting). Archives can also be
+//! built from already-open [`std::fs::File`]s ([`Archive::from_file`],
+//! [`Archive::from_parts`]) and from split `.zimaa`/`.zimab`/… part sets,
+//! which are read as one logical stream:
+//!
+//! ```no_run
+//! use zimru::{Archive, Backend};
+//!
+//! let a = Archive::open_with_backend("wiki.zimaa", Backend::Pread)?;
+//! println!("{} parts, {} bytes, checksum ok: {}", a.part_count(), a.file_len(), a.check()?);
+//! # Ok::<(), zimru::Error>(())
+//! ```
+//!
 //! [ZIM file format]: https://wiki.openzim.org/wiki/ZIM_file_format
 
 pub mod archive;
@@ -67,6 +85,7 @@ pub mod header;
 pub mod io_hints;
 pub mod mime;
 mod raw;
+mod source;
 pub mod uuid;
 #[cfg(feature = "writer")]
 pub mod writer;
@@ -75,12 +94,14 @@ pub mod writer;
 pub mod cffi;
 
 pub use archive::{
-    Archive, Blob, ClusterCacheStats, DirectAccess, Entry, EntryIter, Item, PrefixIter, Summary,
-    NS_ARTICLES_LEGACY, NS_CONTENT_NEW, NS_INDEX, NS_METADATA, NS_WELLKNOWN,
+    Archive, Blob, ClusterCacheStats, DirectAccess, Entry, EntryIter, Item, PartDirectAccess,
+    PrefixIter, Summary, MAX_SPLIT_PARTS, NS_ARTICLES_LEGACY, NS_CONTENT_NEW, NS_INDEX,
+    NS_METADATA, NS_WELLKNOWN,
 };
 pub use cluster::{Cluster, Compression};
 pub use dirent::{ArticleEntry, Dirent, RedirectEntry};
 pub use error::{Error, Result};
 pub use header::Header;
 pub use mime::MimeList;
+pub use source::Backend;
 pub use uuid::{Uuid, UuidParseError};
