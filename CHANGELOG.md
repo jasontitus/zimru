@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `reader`: positional-read backend. `Backend::Pread` (selected with
+  `Archive::open_with_backend`, `Archive::from_file` or
+  `Archive::from_parts`) reads with `pread` (Unix) / `seek_read` (Windows)
+  and never maps the archive, so 32-bit targets can read multi-gigabyte
+  archives and storage that is truncated or disappears while open yields
+  errors instead of `SIGBUS`. `Backend::Mmap` remains the default for
+  `Archive::open`, with unchanged zero-copy behaviour. Both backends share
+  one byte-source layer that validates every offset taken from the file
+  against the archive length.
+- `reader`: open from already-open file handles: `Archive::from_file` and
+  `Archive::from_parts` take ownership of `std::fs::File`s and never reopen
+  by path or seek.
+- `reader`: split archives (`.zimaa`, `.zimab`, …) are read in place as one
+  logical stream, with reads spanning part boundaries.
+  `Archive::open`/`open_with_backend` discover the parts from `foo.zimaa`
+  or a missing `foo.zim` (`Archive::resolve_parts` exposes the rule);
+  `Archive::from_parts` takes an explicit ordered list. Zero-length parts
+  and total lengths overflowing `u64` are rejected. `Archive::check`
+  verifies the MD5 across parts. New accessors: `part_count`,
+  `is_multipart`, `part_size`, `backend`, `try_clone_part` (duplicate
+  handle), and `MAX_SPLIT_PARTS`.
+- `reader`: `Archive::blob_direct_access_part` / `PartDirectAccess` give the
+  part index and in-part offset of an uncompressed blob, and report blobs
+  straddling two parts as not directly accessible.
+- C API: `zimru_archive_open_with_backend`, `zimru_archive_open_parts`,
+  `zimru_archive_open_fds` (duplicates the caller's descriptors),
+  `zimru_backend_t`, `zimru_archive_backend`, `zimru_archive_part_count`,
+  `zimru_archive_part_size`, `zimru_archive_part_dup_fd`,
+  `zimru_archive_blob_direct_access_part`, `zimru_item_direct_access_part`
+  and `zimru_part_direct_access_t`. `zimru_archive_is_multipart` now
+  reports the real value.
+- `benches/read_backends.rs`: dirent scan, path lookup, cluster decode and
+  MD5 benchmarks per backend.
+
+### Changed
+- `Archive::open` (and `zimru_archive_open`) now open split archives: a
+  `.zimaa` path opens the whole part set, and a missing `foo.zim` whose
+  `foo.zimaa` exists opens the parts. An existing single file always wins.
+- `Archive::file_len` is the logical length (sum of parts for a split
+  archive). Archives opened by path keep their file handle open (needed
+  for `try_clone_part`; previously the descriptor was closed after
+  mapping).
+- `Archive::blob_direct_access` reports `is_direct = false` for split
+  archives, because its `file_offset` names a position in a single file.
+- `Item::warmup` works on both backends and on split archives.
+- `zimsplit` refuses input that is already a split archive; `zimrecreate`
+  reads split sources and refuses an output that aliases any source part.
+
 ### Security
 - `zimdump dump`: entry paths from the archive are sanitized (`..` and `.`
   segments dropped), closing a path traversal that let a crafted ZIM write

@@ -127,6 +127,6 @@ jobs:
           47849c47e10929b55c954a15691191fa1d5ce07570d787e93d9a1d4cfba3933b  zim-cache/wikipedia_zh_chemistry_mini.zim
           EOF
       - name: cargo test (real archives, fixtures required)
-        run: cargo test --release --test real_files -- --nocapture
+        run: cargo test --release --test real_files --test read_backends -- --nocapture
         env:
           ZIMRU_REQUIRE_FIXTURES: "1"

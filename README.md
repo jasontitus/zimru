@@ -49,10 +49,11 @@ and benchmark notes are not a current support matrix.
 |---|---|---|
 | ZIM versions | Legacy 5.0 and 6.0 namespaces; modern 6.1+ namespaces | Major versions other than 5 and 6 are rejected. Recognizing a future minor version does not imply support for every future feature. |
 | Cluster compression | Uncompressed (0/1), XZ (4), Zstd (5); standard and extended offsets | Deprecated zlib/bzip2 clusters are rejected. Decompression has explicit size limits. |
-| Reader | Path/title lookup, metadata, redirects, cluster access, checksum and structural checks | Input files are memory-mapped: do not modify or truncate them while open. |
+| Reader | Path/title lookup, metadata, redirects, cluster access, checksum and structural checks | Two backends. `Archive::open` memory-maps the input: do not modify or truncate it while open (a mapped file that shrinks faults with `SIGBUS`). `Backend::Pread` uses positional reads instead: no address space is consumed (32-bit targets can read multi-gigabyte archives) and a file that is truncated or whose storage disappears yields read errors; lookups cost a system call per probe. |
 | Title listings | Modern article-only v1 listing, with legacy listing fallback | Article title iteration is not an enumeration of all resources; use path iteration for all entries. |
 | Writer | ZIM 6.3 output, metadata, illustrations, redirects, raw/XZ/Zstd clusters | Front articles are HTML entries and redirects resolving to them. Directory fields must be valid format strings; duplicate entry keys are rejected. |
-| Multipart archives | `zimsplit` creates cluster-boundary-aligned parts | The reader does not transparently join `.zimaa`, `.zimab`, etc. Join them in suffix order before opening with zimru. |
+| Split archives | `.zimaa`, `.zimab`, … are read in place as one archive: by path (`foo.zimaa`, or `foo.zim` when only the parts exist) or from an ordered list of open files. `zimsplit` creates cluster-boundary-aligned parts | Parts must be a plain byte-wise split; path discovery stops at the first missing suffix and covers at most `aa`–`zz` (676 parts). A missing or truncated part surfaces as read errors and a checksum mismatch, not at open. `blob_direct_access` reports split archives as not direct; use `blob_direct_access_part`. `zimsplit` refuses already-split input. |
+| File handles | Archives can be built from already-open `std::fs::File`s (on Unix, e.g. from a descriptor via `File::from_raw_fd`); nothing is reopened by path | On Unix only `pread` is used, never `seek`. On Windows `seek_read` also moves the handle's file pointer; zimru does not rely on it, but other users of a duplicated handle must not either. |
 | C API | Reader and writer handles, blobs, error codes, metadata, chunked input | Not libzim's C++ ABI. Follow the generated header's ownership and error contracts. |
 | Search | Optional external `xapianbuilder` integration during CLI creation | No built-in Xapian query engine. A working external helper is required to produce search indexes. |
 | Platforms | Linux and macOS are exercised by CI | Windows is not a tested support target. Filesystem-specific operations may be unavailable there. |
@@ -132,8 +133,49 @@ streaming decompressor.
 
 For parallel workloads, `par_iter_by_path()` scans entries and
 `par_clusters()` processes clusters. Propagate errors rather than silently
-using `filter_map(Result::ok)` in validation code. The generated API docs
-contain the complete method contracts:
+using `filter_map(Result::ok)` in validation code.
+
+### Backends, open file handles and split archives
+
+```rust
+use std::fs::File;
+use zimru::{Archive, Backend};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Positional reads instead of a memory map: for 32-bit processes and
+    // for storage that may be truncated or disappear while open.
+    let a = Archive::open_with_backend("wiki.zim", Backend::Pread)?;
+
+    // Split archives: `wiki.zimaa`, `wiki.zimab`, … are found from either
+    // `wiki.zimaa` or a missing `wiki.zim`.
+    let split = Archive::open("wiki.zim")?;
+    println!("{} part(s), {} bytes", split.part_count(), split.file_len());
+
+    // Already-open handles, in part order; ownership moves to the archive.
+    let parts = vec![File::open("wiki.zimaa")?, File::open("wiki.zimab")?];
+    let b = Archive::from_parts(parts, Backend::Pread)?;
+
+    // Hand an uncompressed blob (e.g. an embedded full-text index) to
+    // another library: which part, where in it, and a handle of its own.
+    let item = b.get_item("some/item")?;
+    let loc = b.blob_direct_access_part(item.cluster_index(), item.blob_index())?;
+    if loc.is_direct {
+        let file = b.try_clone_part(loc.part_index as usize)?;
+        println!("{} bytes at {} in part {}", loc.size, loc.part_offset, loc.part_index);
+        drop(file);
+    }
+    drop(a);
+    Ok(())
+}
+```
+
+Both backends produce identical results; the test suite checks this on
+every fixture, including split sets cut inside dirents, clusters and the
+checksum. Every offset read from the archive is validated against the
+archive's total length before reading, and decompression limits apply
+unchanged.
+
+The generated API docs contain the complete method contracts:
 
 ```sh
 cargo doc --all-features --no-deps --open
@@ -216,8 +258,18 @@ regenerated indexes and well-known entries are not copied byte-for-byte.
 
 Include `include/zimru.h` and link with `libzimru`. Build the library with
 `--features cffi` in the same profile used by your application/tests. See
-`tests/cffi_smoke.c`, `tests/cffi_smoke.cpp` and
-`tests/cffi_writer_smoke.c` for complete original consumers.
+`tests/cffi_smoke.c`, `tests/cffi_smoke.cpp`,
+`tests/cffi_parts_smoke.c` and `tests/cffi_writer_smoke.c` for complete
+original consumers.
+
+- `zimru_archive_open_with_backend`, `zimru_archive_open_parts` (ordered
+  part paths) and `zimru_archive_open_fds` (ordered descriptors) select a
+  `zimru_backend_t` (`zimru_backend_t_Mmap` or `zimru_backend_t_Pread`).
+  `zimru_archive_open_fds` duplicates each descriptor; the caller keeps
+  ownership of its own and may close them as soon as the call returns.
+- `zimru_archive_blob_direct_access_part` / `zimru_item_direct_access_part`
+  report the part index and in-part offset of an uncompressed blob;
+  `zimru_archive_part_dup_fd` returns a caller-owned descriptor for a part.
 
 - Handles have matching `*_free` functions; archives use
   `zimru_archive_close`.
