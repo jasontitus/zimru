@@ -130,3 +130,7 @@ codegen-units = 1
 # refuses to link against it ("mis-aligned LINKEDIT string pool"). macOS
 # debuginfo is unpacked into .o files regardless, so nothing is lost.
 strip = "none"
+
+[[bench]]
+name = "read_backends"
+harness = false
