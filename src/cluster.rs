@@ -150,6 +150,68 @@ impl Cluster {
     }
 }
 
+/// Classify a cluster info byte for in-place access: `Some(extended)`
+/// for an uncompressed cluster (whose offset table can be read straight
+/// from the file), `None` for xz/zstd, and `Err(UnsupportedCompression)`
+/// for zlib/bzip2/unknown compression ids, mirroring [`Cluster::parse`].
+pub(crate) fn uncompressed_layout(info: u8) -> Result<Option<bool>> {
+    match info & 0x0F {
+        COMPRESSION_NONE_LEGACY | COMPRESSION_NONE => Ok(Some(info & EXTENDED_FLAG != 0)),
+        COMPRESSION_XZ | COMPRESSION_ZSTD => Ok(None),
+        other => Err(Error::UnsupportedCompression(other)),
+    }
+}
+
+/// Validate the first blob offset of an uncompressed body of `body_len`
+/// bytes and return the blob count it implies.
+fn count_from_first(first: u64, body_len: u64, extended: bool) -> Result<u32> {
+    let width = if extended { 8 } else { 4 };
+    if first < width || !first.is_multiple_of(width) || first > body_len {
+        return Err(Error::Truncated(first));
+    }
+    u32::try_from(first / width - 1).map_err(|_| Error::Truncated(first))
+}
+
+/// Length in bytes of the blob-offset table of an uncompressed body of
+/// `body_len` bytes, given at least the body's first offset in `head`.
+/// The table is validated to lie within the body.
+pub(crate) fn offset_table_len(head: &[u8], body_len: u64, extended: bool) -> Result<u64> {
+    let first = read_off(head, 0, extended)?;
+    count_from_first(first, body_len, extended)?;
+    Ok(first)
+}
+
+/// Resolve blob `blob_idx`'s byte range within an uncompressed body of
+/// `body_len` bytes. `read_off(pos)` returns the table entry stored at
+/// byte `pos` of the body (and must fail with `Truncated(pos)` when the
+/// entry is not inside the body). Only the first entry and the two
+/// entries bounding the blob are read, so callers backed by positional
+/// reads never touch the rest of the table.
+pub(crate) fn blob_range_with(
+    extended: bool,
+    body_len: u64,
+    blob_idx: u32,
+    mut read_off: impl FnMut(usize) -> Result<u64>,
+) -> Result<Range<u64>> {
+    let ptr_size = if extended { 8 } else { 4 };
+    let first = read_off(0)?;
+    let blob_count = count_from_first(first, body_len, extended)?;
+    if blob_idx >= blob_count {
+        return Err(Error::BadBlobIndex {
+            cluster: u32::MAX,
+            blob: blob_idx,
+            count: blob_count,
+        });
+    }
+    let off_pos = blob_idx as usize * ptr_size;
+    let start = read_off(off_pos)?;
+    let end = read_off(off_pos + ptr_size)?;
+    if start < first || end < start || end > body_len {
+        return Err(Error::Truncated(end));
+    }
+    Ok(start..end)
+}
+
 /// Resolve a blob's byte range within the payload of the on-disk cluster
 /// bytes `raw` (info byte included) **without copying or caching the
 /// payload** — only valid when the cluster is stored uncompressed, where
@@ -162,32 +224,15 @@ pub(crate) fn raw_blob_range(raw: &[u8], blob_idx: u32) -> Result<Option<Range<u
     if raw.is_empty() {
         return Err(Error::Truncated(0));
     }
-    let info = raw[0];
-    match info & 0x0F {
-        COMPRESSION_NONE_LEGACY | COMPRESSION_NONE => {}
-        COMPRESSION_XZ | COMPRESSION_ZSTD => return Ok(None),
-        other => return Err(Error::UnsupportedCompression(other)),
-    }
-    let extended = info & EXTENDED_FLAG != 0;
+    let Some(extended) = uncompressed_layout(raw[0])? else {
+        return Ok(None);
+    };
     let body = &raw[1..];
-    let ptr_size = if extended { 8 } else { 4 };
-    let blob_count = offset_count(body, extended)?;
-    let first = (blob_count as u64 + 1) * ptr_size as u64;
-    if blob_idx >= blob_count {
-        return Err(Error::BadBlobIndex {
-            cluster: u32::MAX,
-            blob: blob_idx,
-            count: blob_count,
-        });
-    }
-    let off_pos = blob_idx as usize * ptr_size;
-    let start = read_off(body, off_pos, extended)?;
-    let end = read_off(body, off_pos + ptr_size, extended)?;
-    if start < first || end < start || end > body.len() as u64 {
-        return Err(Error::Truncated(end));
-    }
-    let (start, end) = (start as usize, end as usize);
-    Ok(Some(start..end))
+    let r = blob_range_with(extended, body.len() as u64, blob_idx, |pos| {
+        read_off(body, pos, extended)
+    })?;
+    // In-memory body: both ends are <= body.len(), so they fit in usize.
+    Ok(Some(r.start as usize..r.end as usize))
 }
 
 /// Validate the whole blob-offset table of the on-disk cluster bytes
@@ -199,32 +244,33 @@ pub(crate) fn validate_raw_offsets(raw: &[u8]) -> Result<bool> {
     if raw.is_empty() {
         return Err(Error::Truncated(0));
     }
-    let info = raw[0];
-    match info & 0x0F {
-        COMPRESSION_NONE_LEGACY | COMPRESSION_NONE => {}
-        COMPRESSION_XZ | COMPRESSION_ZSTD => return Ok(false),
-        other => return Err(Error::UnsupportedCompression(other)),
-    }
-    validate_offsets(&raw[1..], info & EXTENDED_FLAG != 0)?;
+    let Some(extended) = uncompressed_layout(raw[0])? else {
+        return Ok(false);
+    };
+    validate_offsets(&raw[1..], extended)?;
     Ok(true)
 }
 
 fn offset_count(body: &[u8], extended: bool) -> Result<u32> {
-    let width = if extended { 8 } else { 4 };
     let first = read_off(body, 0, extended)?;
-    if first < width || !first.is_multiple_of(width) || first > body.len() as u64 {
-        return Err(Error::Truncated(first));
-    }
-    u32::try_from(first / width - 1).map_err(|_| Error::Truncated(first))
+    count_from_first(first, body.len() as u64, extended)
 }
 
 fn validate_offsets(body: &[u8], extended: bool) -> Result<u32> {
-    let count = offset_count(body, extended)?;
+    validate_offset_table(body, body.len() as u64, extended)
+}
+
+/// Validate a blob-offset table. `table` holds at least the whole table
+/// (a prefix of the body — possibly the entire body) and `body_len` is
+/// the full body length every offset must stay within.
+pub(crate) fn validate_offset_table(table: &[u8], body_len: u64, extended: bool) -> Result<u32> {
+    let first = read_off(table, 0, extended)?;
+    let count = count_from_first(first, body_len, extended)?;
     let width = if extended { 8 } else { 4 };
     let mut prev = (count as u64 + 1) * width as u64;
     for i in 1..=count as usize {
-        let next = read_off(body, i * width, extended)?;
-        if next < prev || next > body.len() as u64 {
+        let next = read_off(table, i * width, extended)?;
+        if next < prev || next > body_len {
             return Err(Error::Truncated(next));
         }
         prev = next;
@@ -232,7 +278,7 @@ fn validate_offsets(body: &[u8], extended: bool) -> Result<u32> {
     Ok(count)
 }
 
-fn read_off(buf: &[u8], off: usize, extended: bool) -> Result<u64> {
+pub(crate) fn read_off(buf: &[u8], off: usize, extended: bool) -> Result<u64> {
     if extended {
         crate::raw::u64_at(buf, off)
     } else {
