@@ -240,6 +240,46 @@ fn recreate_rejects_same_source_path_without_changing_bytes() {
     assert_eq!(fs::read(&source).unwrap(), bytes);
 }
 
+#[test]
+fn recreate_reads_split_sources_and_refuses_part_aliases() {
+    let dir = TempDir::new();
+    let source = dir.path("source.zim");
+    let (bytes, mut offsets) = modern_fixture(8, 100);
+    offsets.sort_unstable();
+    fs::write(&source, &bytes).unwrap();
+    let whole = dir.path("whole.zim");
+    assert_success(recreate(&source, &whole));
+    // Split by hand at a cluster boundary and in the middle of a cluster.
+    let cuts = [offsets[3], offsets[5] + 7, bytes.len() as u64];
+    let stem = dir.path("split.zim");
+    let mut prev = 0;
+    for (index, &cut) in cuts.iter().enumerate() {
+        fs::write(part_path(&stem, index), &bytes[prev as usize..cut as usize]).unwrap();
+        prev = cut;
+    }
+    fs::remove_file(&source).unwrap();
+    let from_split = dir.path("from-split.zim");
+    assert_success(recreate(&stem, &from_split));
+    let (a, b) = (
+        Archive::open(&whole).unwrap(),
+        Archive::open(&from_split).unwrap(),
+    );
+    assert_eq!(a.entry_count(), b.entry_count());
+    for (x, y) in a.iter_by_path().zip(b.iter_by_path()) {
+        let (x, y) = (x.unwrap(), y.unwrap());
+        assert_eq!(x.path(), y.path());
+        assert_eq!(
+            x.item().unwrap().get_data().unwrap().data(),
+            y.item().unwrap().get_data().unwrap().data()
+        );
+    }
+    // The output may not overwrite one of the source parts.
+    let middle = part_path(&stem, 1);
+    let before = fs::read(&middle).unwrap();
+    assert!(!recreate(&stem, &middle).status.success());
+    assert_eq!(fs::read(&middle).unwrap(), before);
+}
+
 #[cfg(unix)]
 #[test]
 fn recreate_rejects_hardlink_and_symlink_aliases() {
@@ -464,6 +504,30 @@ fn split_stops_at_supported_zz_suffix_and_rejects_more_parts_before_writing() {
     }
     assert_eq!(joined, bytes);
     assert!(!dir.path("parts.zimaaa").exists());
+    // The reader discovers the full aa..zz set and reads it like the source.
+    let whole = Archive::open(&source).unwrap();
+    for opened in [
+        Archive::open(&prefix).unwrap(),
+        Archive::open_with_backend(part_path(&prefix, 0), zimru::Backend::Pread).unwrap(),
+    ] {
+        assert_eq!(opened.part_count(), zimru::MAX_SPLIT_PARTS);
+        assert_eq!(opened.file_len(), bytes.len() as u64);
+        assert!(opened.check().unwrap());
+        for (a, b) in whole.iter_by_path().zip(opened.iter_by_path()) {
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert_eq!(a.path(), b.path());
+            assert_eq!(
+                a.item().unwrap().get_data().unwrap().data(),
+                b.item().unwrap().get_data().unwrap().data()
+            );
+        }
+    }
+    // Splitting an already-split set is refused without writing anything.
+    let resplit = dir.path("resplit.zim");
+    let output = split(&prefix, &resplit, 10, true);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already a split archive"));
+    assert!(!part_path(&resplit, 0).exists());
     let (too_many, _) = modern_fixture(676, 1);
     fs::write(&source, too_many).unwrap();
     let other_prefix = dir.path("overflow.zim");

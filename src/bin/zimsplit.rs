@@ -18,7 +18,7 @@ use zimru::{Archive, Error};
 const VERSION: &str = "zimsplit (zimru) 0.1.0";
 const DEFAULT_SIZE: u64 = 2_000_000_000;
 const READ_BUF: usize = 4 * 1024 * 1024;
-const MAX_PARTS: usize = 26 * 26;
+const MAX_PARTS: usize = zimru::MAX_SPLIT_PARTS;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -185,6 +185,14 @@ fn run(file: &str, prefix: &str, size: u64, force: bool) -> Result<(), Error> {
         return Err(invalid_input("--size must be > 0"));
     }
     let archive = Archive::open(file)?;
+    // The copy below reads `file` itself, which for a split set is only
+    // the first part.
+    if archive.is_multipart() {
+        return Err(invalid_input(format!(
+            "{file} is already a split archive ({} parts); join the parts first",
+            archive.part_count()
+        )));
+    }
     let ends = part_ends(&archive, size, force)?;
     let prefix = if prefix.ends_with(".zim") {
         prefix.to_owned()

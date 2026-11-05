@@ -175,7 +175,11 @@ fn run(
     without_indexes: bool,
     xapianbuilder_path: Option<&std::path::Path>,
 ) -> Result<(), zimru::Error> {
-    ensure_distinct_output(Path::new(src), Path::new(dst))?;
+    // A split source is read from all of its parts; the output must not
+    // alias any of them.
+    for part in Archive::resolve_parts(src) {
+        ensure_distinct_output(&part, Path::new(dst))?;
+    }
     let source = Archive::open(src)?;
     let legacy = !source.header().uses_new_namespaces();
     // Keep all intermediate files beside the destination, but inside a
