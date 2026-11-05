@@ -1,9 +1,10 @@
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_int, CStr, CString};
 use std::path::PathBuf;
 
 use crate::cffi::entry::{zimru_entry_t, ENTRY_VTABLE};
 use crate::cffi::error::{set_err, zimru_error_t};
-use crate::Archive;
+use crate::cffi::item::zimru_part_direct_access_t;
+use crate::{Archive, Backend};
 
 /// Opaque handle wrapping a [`crate::Archive`] plus the caches used to
 /// give C callers stable pointers.
@@ -22,25 +23,13 @@ pub struct zimru_archive_t {
     pub(crate) metadata_keys: std::sync::OnceLock<Vec<CString>>,
 }
 
-/// Open the archive at `path` (UTF-8, NUL-terminated). Returns NULL on
-/// failure and sets `*err`.
-#[no_mangle]
-pub unsafe extern "C" fn zimru_archive_open(
-    path: *const c_char,
+/// Box an opened archive as a C handle, or report the error. Shared by
+/// every `zimru_archive_open*` entry point.
+fn into_handle(
+    result: crate::Result<Archive>,
     err: *mut *mut zimru_error_t,
 ) -> *mut zimru_archive_t {
-    if path.is_null() {
-        set_err(err, crate::Error::EntryNotFound);
-        return std::ptr::null_mut();
-    }
-    let path_str = match CStr::from_ptr(path).to_str() {
-        Ok(s) => s,
-        Err(_) => {
-            set_err(err, crate::Error::BadUtf8(0));
-            return std::ptr::null_mut();
-        }
-    };
-    match Archive::open(PathBuf::from(path_str)) {
+    match result {
         Ok(a) => Box::into_raw(Box::new(zimru_archive_t {
             inner: a,
             metadata_values: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -49,6 +38,258 @@ pub unsafe extern "C" fn zimru_archive_open(
         Err(e) => {
             set_err(err, e);
             std::ptr::null_mut()
+        }
+    }
+}
+
+/// Error for a bad argument (reported with code `Io`, like other
+/// argument errors raised by the Rust API).
+fn invalid_argument(msg: &str) -> crate::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.to_string()).into()
+}
+
+/// Borrow a NUL-terminated UTF-8 path, or report why it is unusable.
+unsafe fn path_arg(path: *const c_char) -> Result<PathBuf, crate::Error> {
+    if path.is_null() {
+        return Err(crate::Error::EntryNotFound);
+    }
+    CStr::from_ptr(path)
+        .to_str()
+        .map(PathBuf::from)
+        .map_err(|_| crate::Error::BadUtf8(0))
+}
+
+/// Read backend selector for [`zimru_archive_open_with_backend`],
+/// [`zimru_archive_open_parts`] and [`zimru_archive_open_fds`]; passed
+/// as a `uint32_t`. Mirrors [`crate::Backend`].
+#[repr(u32)]
+pub enum zimru_backend_t {
+    /// Memory-map the archive (the default of `zimru_archive_open`).
+    Mmap = 0,
+    /// Positional reads (`pread`), nothing mapped: for 32-bit processes
+    /// and storage that may be truncated or disappear while open.
+    Pread = 1,
+}
+
+fn backend_arg(backend: u32) -> Result<Backend, crate::Error> {
+    match backend {
+        b if b == zimru_backend_t::Mmap as u32 => Ok(Backend::Mmap),
+        b if b == zimru_backend_t::Pread as u32 => Ok(Backend::Pread),
+        _ => Err(invalid_argument("unknown zimru_backend_t value")),
+    }
+}
+
+/// Open the archive at `path` (UTF-8, NUL-terminated), memory mapped.
+/// Returns NULL on failure and sets `*err`. Same as
+/// [`zimru_archive_open_with_backend`] with `zimru_backend_t_Mmap`, so a
+/// split archive is recognised too.
+#[no_mangle]
+pub unsafe extern "C" fn zimru_archive_open(
+    path: *const c_char,
+    err: *mut *mut zimru_error_t,
+) -> *mut zimru_archive_t {
+    zimru_archive_open_with_backend(path, zimru_backend_t::Mmap as u32, err)
+}
+
+/// Open the archive at `path` (UTF-8, NUL-terminated) with `backend` (a
+/// `zimru_backend_t` value). `path` may name a single `.zim` file, the
+/// first part of a split archive (`foo.zimaa`), or a missing `foo.zim`
+/// whose split parts `foo.zimaa`, `foo.zimab`, … exist; parts are
+/// discovered in suffix order up to the first missing one. Returns NULL
+/// on failure and sets `*err`.
+#[no_mangle]
+pub unsafe extern "C" fn zimru_archive_open_with_backend(
+    path: *const c_char,
+    backend: u32,
+    err: *mut *mut zimru_error_t,
+) -> *mut zimru_archive_t {
+    let result = path_arg(path)
+        .and_then(|p| Ok((p, backend_arg(backend)?)))
+        .and_then(|(p, b)| Archive::open_with_backend(p, b));
+    into_handle(result, err)
+}
+
+/// Open a split archive from an ordered array of `count` part paths
+/// (UTF-8, NUL-terminated; `.zimaa` first). No discovery is done: the
+/// parts are read, in the given order, as one logical byte stream. A
+/// single path is a one-part archive. Returns NULL on failure (including
+/// `count == 0`, a NULL path, an empty part, or a length overflow) and
+/// sets `*err`.
+#[no_mangle]
+pub unsafe extern "C" fn zimru_archive_open_parts(
+    paths: *const *const c_char,
+    count: usize,
+    backend: u32,
+    err: *mut *mut zimru_error_t,
+) -> *mut zimru_archive_t {
+    let result = (|| {
+        let backend = backend_arg(backend)?;
+        if paths.is_null() || count == 0 {
+            return Err(invalid_argument("no archive parts given"));
+        }
+        let mut files = Vec::with_capacity(count);
+        for &p in std::slice::from_raw_parts(paths, count) {
+            files.push(std::fs::File::open(path_arg(p)?)?);
+        }
+        Archive::from_parts(files, backend)
+    })();
+    into_handle(result, err)
+}
+
+/// Open an archive from an ordered array of `count` already-open file
+/// descriptors (one per part, `.zimaa` first; a single descriptor for a
+/// plain `.zim`). Nothing is reopened by path.
+///
+/// Ownership: the caller keeps ownership of every descriptor in `fds`.
+/// zimru duplicates each one (`fcntl(F_DUPFD_CLOEXEC)`) and only ever
+/// uses its duplicates, with positional reads that never move the
+/// shared file offset, so the caller may close its descriptors as soon
+/// as this returns. The duplicates are closed by
+/// [`zimru_archive_close`].
+///
+/// Unix only: elsewhere this always fails with an `Io` error. Returns
+/// NULL on failure and sets `*err`.
+#[no_mangle]
+pub unsafe extern "C" fn zimru_archive_open_fds(
+    fds: *const c_int,
+    count: usize,
+    backend: u32,
+    err: *mut *mut zimru_error_t,
+) -> *mut zimru_archive_t {
+    let result = (|| {
+        let backend = backend_arg(backend)?;
+        if fds.is_null() || count == 0 {
+            return Err(invalid_argument("no archive parts given"));
+        }
+        dup_fds(std::slice::from_raw_parts(fds, count))
+            .and_then(|files| Archive::from_parts(files, backend))
+    })();
+    into_handle(result, err)
+}
+
+#[cfg(unix)]
+unsafe fn dup_fds(fds: &[c_int]) -> crate::Result<Vec<std::fs::File>> {
+    use std::os::fd::BorrowedFd;
+    fds.iter()
+        .map(|&fd| {
+            if fd < 0 {
+                return Err(invalid_argument("negative file descriptor"));
+            }
+            // SAFETY: the caller guarantees `fd` is open for the duration
+            // of the call; it is only borrowed long enough to duplicate.
+            let owned = BorrowedFd::borrow_raw(fd).try_clone_to_owned()?;
+            Ok(std::fs::File::from(owned))
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+unsafe fn dup_fds(_fds: &[c_int]) -> crate::Result<Vec<std::fs::File>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "opening from file descriptors is only supported on Unix",
+    )
+    .into())
+}
+
+/// The backend the archive reads through, as a `zimru_backend_t` value.
+#[no_mangle]
+pub unsafe extern "C" fn zimru_archive_backend(arc: *const zimru_archive_t) -> u32 {
+    if arc.is_null() {
+        return zimru_backend_t::Mmap as u32;
+    }
+    match (*arc).inner.backend() {
+        Backend::Mmap => zimru_backend_t::Mmap as u32,
+        Backend::Pread => zimru_backend_t::Pread as u32,
+    }
+}
+
+/// Number of parts the archive was opened from (1 for a single file).
+/// Returns 0 on a NULL archive.
+#[no_mangle]
+pub unsafe extern "C" fn zimru_archive_part_count(arc: *const zimru_archive_t) -> u32 {
+    if arc.is_null() {
+        return 0;
+    }
+    (*arc).inner.part_count() as u32
+}
+
+/// Byte length of part `idx`; 0 if `idx` is out of range or `arc` is
+/// NULL.
+#[no_mangle]
+pub unsafe extern "C" fn zimru_archive_part_size(arc: *const zimru_archive_t, idx: u32) -> u64 {
+    if arc.is_null() {
+        return 0;
+    }
+    (*arc).inner.part_size(idx as usize).unwrap_or(0)
+}
+
+/// A new file descriptor duplicating part `idx` of the archive, owned by
+/// the caller (close it with `close(2)`); it stays valid after the
+/// archive is closed. Typically paired with
+/// [`zimru_archive_blob_direct_access_part`] to hand a library its own
+/// descriptor plus an absolute offset. The duplicate shares the file
+/// offset with zimru's descriptor; zimru never uses that offset, and the
+/// caller should prefer positional reads too. Returns -1 and sets `*err`
+/// on failure (bad index, archive without a file, non-Unix platform).
+#[no_mangle]
+pub unsafe extern "C" fn zimru_archive_part_dup_fd(
+    arc: *const zimru_archive_t,
+    idx: u32,
+    err: *mut *mut zimru_error_t,
+) -> c_int {
+    if arc.is_null() {
+        set_err(err, invalid_argument("NULL archive"));
+        return -1;
+    }
+    match (*arc).inner.try_clone_part(idx as usize) {
+        #[cfg(unix)]
+        Ok(f) => std::os::fd::IntoRawFd::into_raw_fd(f),
+        #[cfg(not(unix))]
+        Ok(_) => {
+            set_err(
+                err,
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "file descriptors are only available on Unix",
+                )
+                .into(),
+            );
+            -1
+        }
+        Err(e) => {
+            set_err(err, e);
+            -1
+        }
+    }
+}
+
+/// Part-aware direct-access info for blob `blob` of cluster `cluster`:
+/// which part holds the bytes and where inside it. `out->is_direct` is
+/// false (other fields zero) for a compressed cluster or a blob that
+/// straddles two parts. Returns false and sets `*err` if the cluster or
+/// blob index is invalid; `out` is then left zeroed.
+#[no_mangle]
+pub unsafe extern "C" fn zimru_archive_blob_direct_access_part(
+    arc: *const zimru_archive_t,
+    cluster: u32,
+    blob: u32,
+    out: *mut zimru_part_direct_access_t,
+    err: *mut *mut zimru_error_t,
+) -> bool {
+    if arc.is_null() || out.is_null() {
+        set_err(err, invalid_argument("NULL archive or output pointer"));
+        return false;
+    }
+    match (*arc).inner.blob_direct_access_part(cluster, blob) {
+        Ok(info) => {
+            *out = info.into();
+            true
+        }
+        Err(e) => {
+            *out = crate::PartDirectAccess::default().into();
+            set_err(err, e);
+            false
         }
     }
 }
@@ -321,17 +562,13 @@ pub unsafe extern "C" fn zimru_archive_uses_new_namespaces(arc: *const zimru_arc
 }
 
 /// True iff the archive was opened from a split `.zimaa`/`.zimab`/...
-/// part-set rather than a single `.zim` file. zimru does not yet
-/// implement multipart open, so this currently always returns `false`;
-/// the accessor exists so downstream tooling that branches on it
-/// (single- vs multi-URL download flows) can compile and run against
-/// zimru without conditionally compiling the call out.
+/// part set of more than one part rather than a single `.zim` file.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_archive_is_multipart(arc: *const zimru_archive_t) -> bool {
     if arc.is_null() {
         return false;
     }
-    false
+    (*arc).inner.is_multipart()
 }
 
 /// Reconfigure the cluster-cache byte budget. The cache holds
@@ -744,7 +981,8 @@ pub unsafe extern "C" fn zimru_archive_metadata(
     }
 }
 
-/// On-disk byte length of the archive (the mmapped extent).
+/// Byte length of the archive: the file size, or for a split archive
+/// the sum of all part sizes.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_archive_filesize(arc: *const zimru_archive_t) -> u64 {
     if arc.is_null() {

@@ -66,6 +66,12 @@
 #define DEFAULT_CLUSTER_CACHE_MAX_BYTES ((64 * 1024) * 1024)
 
 /**
+ * Largest number of parts a split archive can have: the two-letter
+ * suffixes `aa` through `zz` (26 × 26).
+ */
+#define MAX_SPLIT_PARTS 676
+
+/**
  * Decompressed-size ceiling for standard (u32 blob offsets) clusters.
  * The format cannot address payload bytes past `u32::MAX` with 4-byte
  * offsets, so anything larger is corrupt input or a decompression bomb.
@@ -107,6 +113,30 @@
  * can drop it via [`Creator::set_compression_level`] or `ZSTD_CLEVEL`.
  */
 #define DEFAULT_ZSTD_LEVEL 19
+
+/**
+ * Read backend selector for [`zimru_archive_open_with_backend`],
+ * [`zimru_archive_open_parts`] and [`zimru_archive_open_fds`]; passed
+ * as a `uint32_t`. Mirrors [`crate::Backend`].
+ */
+enum zimru_backend_t
+#ifdef __cplusplus
+  : uint32_t
+#endif // __cplusplus
+ {
+  /**
+   * Memory-map the archive (the default of `zimru_archive_open`).
+   */
+  zimru_backend_t_Mmap = 0,
+  /**
+   * Positional reads (`pread`), nothing mapped: for 32-bit processes
+   * and storage that may be truncated or disappear while open.
+   */
+  zimru_backend_t_Pread = 1,
+};
+#ifndef __cplusplus
+typedef uint32_t zimru_backend_t;
+#endif // __cplusplus
 
 /**
  * Numeric error codes corresponding to [`crate::Error`] variants. Stable
@@ -183,6 +213,32 @@ typedef struct zimru_error_t zimru_error_t;
 typedef struct zimru_item_t zimru_item_t;
 
 /**
+ * Part-aware direct-access info. POD struct populated by
+ * [`zimru_item_direct_access_part`] and
+ * `zimru_archive_blob_direct_access_part`; mirrors
+ * [`crate::PartDirectAccess`].
+ *
+ * When `is_direct` is `true`, the item's bytes are stored uncompressed
+ * entirely inside part `part_index` (0 for a single-file archive, else
+ * the index into the part list, `.zimaa` being 0), starting
+ * `part_offset` bytes into that part, for `size` bytes. Combine with
+ * `zimru_archive_part_dup_fd` to hand another library its own
+ * descriptor plus an absolute offset. `logical_offset` is the position
+ * in the concatenation of all parts.
+ *
+ * `is_direct` is `false` (other fields zero) for items in compressed
+ * clusters and for items whose bytes straddle two parts; use
+ * [`zimru_item_get_data`] for those.
+ */
+typedef struct zimru_part_direct_access_t {
+  bool is_direct;
+  uint32_t part_index;
+  uint64_t part_offset;
+  uint64_t logical_offset;
+  uint64_t size;
+} zimru_part_direct_access_t;
+
+/**
  * Snapshot of cluster-cache occupancy and lifetime counters. Mirrors
  * [`crate::ClusterCacheStats`]. Counters are monotonic over the
  * archive's lifetime — useful for verifying hot-article hit ratios,
@@ -224,6 +280,8 @@ typedef struct zimru_illustration_t {
  *
  * When `is_direct` is `false`, the item lives in a compressed
  * cluster; fall back to [`zimru_item_get_data`] for normal access.
+ * For a split archive `is_direct` is always `false` here, because no
+ * single file holds the archive; use [`zimru_item_direct_access_part`].
  */
 typedef struct zimru_direct_access_t {
   bool is_direct;
@@ -259,10 +317,106 @@ extern "C" {
 #endif // __cplusplus
 
 /**
- * Open the archive at `path` (UTF-8, NUL-terminated). Returns NULL on
- * failure and sets `*err`.
+ * Open the archive at `path` (UTF-8, NUL-terminated), memory mapped.
+ * Returns NULL on failure and sets `*err`. Same as
+ * [`zimru_archive_open_with_backend`] with `zimru_backend_t_Mmap`, so a
+ * split archive is recognised too.
  */
  struct zimru_archive_t *zimru_archive_open(const char *path, struct zimru_error_t **err);
+
+/**
+ * Open the archive at `path` (UTF-8, NUL-terminated) with `backend` (a
+ * `zimru_backend_t` value). `path` may name a single `.zim` file, the
+ * first part of a split archive (`foo.zimaa`), or a missing `foo.zim`
+ * whose split parts `foo.zimaa`, `foo.zimab`, … exist; parts are
+ * discovered in suffix order up to the first missing one. Returns NULL
+ * on failure and sets `*err`.
+ */
+
+struct zimru_archive_t *zimru_archive_open_with_backend(const char *path,
+                                                        uint32_t backend,
+                                                        struct zimru_error_t **err);
+
+/**
+ * Open a split archive from an ordered array of `count` part paths
+ * (UTF-8, NUL-terminated; `.zimaa` first). No discovery is done: the
+ * parts are read, in the given order, as one logical byte stream. A
+ * single path is a one-part archive. Returns NULL on failure (including
+ * `count == 0`, a NULL path, an empty part, or a length overflow) and
+ * sets `*err`.
+ */
+
+struct zimru_archive_t *zimru_archive_open_parts(const char *const *paths,
+                                                 uintptr_t count,
+                                                 uint32_t backend,
+                                                 struct zimru_error_t **err);
+
+/**
+ * Open an archive from an ordered array of `count` already-open file
+ * descriptors (one per part, `.zimaa` first; a single descriptor for a
+ * plain `.zim`). Nothing is reopened by path.
+ *
+ * Ownership: the caller keeps ownership of every descriptor in `fds`.
+ * zimru duplicates each one (`fcntl(F_DUPFD_CLOEXEC)`) and only ever
+ * uses its duplicates, with positional reads that never move the
+ * shared file offset, so the caller may close its descriptors as soon
+ * as this returns. The duplicates are closed by
+ * [`zimru_archive_close`].
+ *
+ * Unix only: elsewhere this always fails with an `Io` error. Returns
+ * NULL on failure and sets `*err`.
+ */
+
+struct zimru_archive_t *zimru_archive_open_fds(const int *fds,
+                                               uintptr_t count,
+                                               uint32_t backend,
+                                               struct zimru_error_t **err);
+
+/**
+ * The backend the archive reads through, as a `zimru_backend_t` value.
+ */
+ uint32_t zimru_archive_backend(const struct zimru_archive_t *arc);
+
+/**
+ * Number of parts the archive was opened from (1 for a single file).
+ * Returns 0 on a NULL archive.
+ */
+ uint32_t zimru_archive_part_count(const struct zimru_archive_t *arc);
+
+/**
+ * Byte length of part `idx`; 0 if `idx` is out of range or `arc` is
+ * NULL.
+ */
+ uint64_t zimru_archive_part_size(const struct zimru_archive_t *arc, uint32_t idx);
+
+/**
+ * A new file descriptor duplicating part `idx` of the archive, owned by
+ * the caller (close it with `close(2)`); it stays valid after the
+ * archive is closed. Typically paired with
+ * [`zimru_archive_blob_direct_access_part`] to hand a library its own
+ * descriptor plus an absolute offset. The duplicate shares the file
+ * offset with zimru's descriptor; zimru never uses that offset, and the
+ * caller should prefer positional reads too. Returns -1 and sets `*err`
+ * on failure (bad index, archive without a file, non-Unix platform).
+ */
+
+int zimru_archive_part_dup_fd(const struct zimru_archive_t *arc,
+                              uint32_t idx,
+                              struct zimru_error_t **err);
+
+/**
+ * Part-aware direct-access info for blob `blob` of cluster `cluster`:
+ * which part holds the bytes and where inside it. `out->is_direct` is
+ * false (other fields zero) for a compressed cluster or a blob that
+ * straddles two parts. Returns false and sets `*err` if the cluster or
+ * blob index is invalid; `out` is then left zeroed.
+ */
+
+bool zimru_archive_blob_direct_access_part(const struct zimru_archive_t *arc,
+                                           uint32_t cluster,
+                                           uint32_t blob,
+                                           struct zimru_part_direct_access_t *out,
+                                           struct zimru_error_t **err);
 
 /**
  * Close and free a `zimru_archive_t` previously returned by
@@ -384,11 +538,7 @@ struct zimru_entry_t *zimru_archive_get_entry_by_title(const struct zimru_archiv
 
 /**
  * True iff the archive was opened from a split `.zimaa`/`.zimab`/...
- * part-set rather than a single `.zim` file. zimru does not yet
- * implement multipart open, so this currently always returns `false`;
- * the accessor exists so downstream tooling that branches on it
- * (single- vs multi-URL download flows) can compile and run against
- * zimru without conditionally compiling the call out.
+ * part set of more than one part rather than a single `.zim` file.
  */
  bool zimru_archive_is_multipart(const struct zimru_archive_t *arc);
 
@@ -556,7 +706,8 @@ const uint8_t *zimru_archive_metadata(const struct zimru_archive_t *arc,
                                       struct zimru_error_t **err);
 
 /**
- * On-disk byte length of the archive (the mmapped extent).
+ * Byte length of the archive: the file size, or for a split archive
+ * the sum of all part sizes.
  */
  uint64_t zimru_archive_filesize(const struct zimru_archive_t *arc);
 
@@ -1039,6 +1190,16 @@ struct zimru_entry_t *zimru_entry_get_redirect_entry(const struct zimru_entry_t 
  * NULL `it` or `out` (no-op).
  */
  void zimru_item_direct_access(const struct zimru_item_t *it, struct zimru_direct_access_t *out);
+
+/**
+ * Populate `out` with part-aware direct-access info for the item. Like
+ * [`zimru_item_direct_access`], a best-effort hint: a corrupt cluster
+ * reference reads as "not direct". Safe on a NULL `it` or `out`
+ * (no-op).
+ */
+
+void zimru_item_direct_access_part(const struct zimru_item_t *it,
+                                   struct zimru_part_direct_access_t *out);
 
 /**
  * Read the item's data as a heap-allocated blob handle. Caller frees

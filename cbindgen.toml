@@ -28,7 +28,7 @@ documentation = true
 
 [export]
 prefix = ""
-include = ["zimru_error_code_t"]
+include = ["zimru_error_code_t", "zimru_backend_t"]
 
 [enum]
 prefix_with_name = true

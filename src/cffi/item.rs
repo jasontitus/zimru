@@ -126,6 +126,8 @@ pub unsafe extern "C" fn zimru_item_size(
 ///
 /// When `is_direct` is `false`, the item lives in a compressed
 /// cluster; fall back to [`zimru_item_get_data`] for normal access.
+/// For a split archive `is_direct` is always `false` here, because no
+/// single file holds the archive; use [`zimru_item_direct_access_part`].
 #[repr(C)]
 pub struct zimru_direct_access_t {
     pub is_direct: bool,
@@ -161,6 +163,63 @@ pub unsafe extern "C" fn zimru_item_direct_access(
     (*out).is_direct = info.is_direct;
     (*out).file_offset = info.file_offset;
     (*out).size = info.size;
+}
+
+/// Part-aware direct-access info. POD struct populated by
+/// [`zimru_item_direct_access_part`] and
+/// `zimru_archive_blob_direct_access_part`; mirrors
+/// [`crate::PartDirectAccess`].
+///
+/// When `is_direct` is `true`, the item's bytes are stored uncompressed
+/// entirely inside part `part_index` (0 for a single-file archive, else
+/// the index into the part list, `.zimaa` being 0), starting
+/// `part_offset` bytes into that part, for `size` bytes. Combine with
+/// `zimru_archive_part_dup_fd` to hand another library its own
+/// descriptor plus an absolute offset. `logical_offset` is the position
+/// in the concatenation of all parts.
+///
+/// `is_direct` is `false` (other fields zero) for items in compressed
+/// clusters and for items whose bytes straddle two parts; use
+/// [`zimru_item_get_data`] for those.
+#[repr(C)]
+pub struct zimru_part_direct_access_t {
+    pub is_direct: bool,
+    pub part_index: u32,
+    pub part_offset: u64,
+    pub logical_offset: u64,
+    pub size: u64,
+}
+
+impl From<crate::PartDirectAccess> for zimru_part_direct_access_t {
+    fn from(p: crate::PartDirectAccess) -> Self {
+        zimru_part_direct_access_t {
+            is_direct: p.is_direct,
+            part_index: p.part_index,
+            part_offset: p.part_offset,
+            logical_offset: p.logical_offset,
+            size: p.size,
+        }
+    }
+}
+
+/// Populate `out` with part-aware direct-access info for the item. Like
+/// [`zimru_item_direct_access`], a best-effort hint: a corrupt cluster
+/// reference reads as "not direct". Safe on a NULL `it` or `out`
+/// (no-op).
+#[no_mangle]
+pub unsafe extern "C" fn zimru_item_direct_access_part(
+    it: *const zimru_item_t,
+    out: *mut zimru_part_direct_access_t,
+) {
+    if it.is_null() || out.is_null() {
+        return;
+    }
+    let item = &(*it).inner;
+    let info = item
+        .archive()
+        .blob_direct_access_part(item.cluster_index(), item.blob_index())
+        .unwrap_or_default();
+    *out = info.into();
 }
 
 /// Read the item's data as a heap-allocated blob handle. Caller frees

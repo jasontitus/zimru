@@ -85,6 +85,11 @@ fn unique_tmp(prefix: &str, suffix: &str) -> PathBuf {
 /// against `libzimru` from `lib_dir`, run the resulting binary on the
 /// ZIM at `zim_path`, and assert exit 0. Tagged label for log output.
 fn build_and_run(label: &str, compiler: &str, extra: &[&str], src: &Path, zim_path: &Path) {
+    build_and_run_args(label, compiler, extra, src, &[zim_path.to_path_buf()]);
+}
+
+/// [`build_and_run`] with an arbitrary argument list for the program.
+fn build_and_run_args(label: &str, compiler: &str, extra: &[&str], src: &Path, args: &[PathBuf]) {
     let lib_dir = target_dir();
     let header_dir = manifest_dir().join("include");
     assert!(
@@ -117,7 +122,7 @@ fn build_and_run(label: &str, compiler: &str, extra: &[&str], src: &Path, zim_pa
     assert!(status.success(), "{label}: compile failed");
 
     let out = Command::new(&bin)
-        .arg(zim_path)
+        .args(args)
         .env("LD_LIBRARY_PATH", &lib_dir)
         .env("DYLD_LIBRARY_PATH", &lib_dir)
         .output()
@@ -163,4 +168,50 @@ fn cpp_consumer_can_read_a_zim_via_the_c_abi() {
     let src = manifest_dir().join("tests").join("cffi_smoke.cpp");
     build_and_run("cffi_smoke_cpp", cxx, &["-std=c++17"], &src, &zim);
     let _ = std::fs::remove_file(&zim);
+}
+
+/// Split-archive, descriptor and positional-read entry points, driven
+/// from C: `tests/cffi_parts_smoke.c`.
+#[cfg(unix)]
+#[test]
+fn c_consumer_can_open_split_archives_and_fds() {
+    let cc = cc().expect("C ABI smoke requires a C compiler on PATH");
+    let zim = unique_tmp("cffi-parts", ".zim");
+    let mut c = Creator::new();
+    c.set_compression(Compression::Zstd);
+    c.set_main_path("home");
+    c.add_item(Item::html("home", "Home", "<p>ZIMRU-OK</p>"));
+    let mut raw = b"ZIMRU-RAW ".to_vec();
+    raw.extend((0..20_000u32).map(|i| (i % 251) as u8));
+    c.add_item(Item::new("raw", "Raw", "application/octet-stream", raw).with_compress(false));
+    c.add_metadata("Title", "cffi parts smoke");
+    c.write_to(&zim).expect("write test zim");
+
+    let bytes = std::fs::read(&zim).unwrap();
+    let stem = unique_tmp("cffi-parts-split", ".zim");
+    let mut parts = Vec::new();
+    let cuts = [
+        1,
+        bytes.len() / 3,
+        bytes.len() / 2,
+        bytes.len() - 1,
+        bytes.len(),
+    ];
+    let mut prev = 0;
+    for (i, &cut) in cuts.iter().enumerate() {
+        let mut p = stem.clone().into_os_string();
+        p.push(format!("a{}", char::from(b'a' + i as u8)));
+        let p = PathBuf::from(p);
+        std::fs::write(&p, &bytes[prev..cut]).unwrap();
+        parts.push(p);
+        prev = cut;
+    }
+    let mut args = vec![zim.clone()];
+    args.extend(parts.iter().cloned());
+    let src = manifest_dir().join("tests").join("cffi_parts_smoke.c");
+    build_and_run_args("cffi_parts_smoke_c", cc, &["-std=c11"], &src, &args);
+    let _ = std::fs::remove_file(&zim);
+    for p in parts {
+        let _ = std::fs::remove_file(p);
+    }
 }
