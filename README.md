@@ -321,3 +321,6 @@ currently open bugs.
 MIT. See [LICENSE](LICENSE). Archive content has its own copyright and
 licensing requirements; the library license does not grant rights to the
 content being packaged.
+
+The vendored Zstandard codec and its reference fixtures carry their own
+MIT, Apache-2.0 and BSD-3-Clause notices. [Codec provenance and licenses](vendor/zstd-rs/ZIMRU.md)

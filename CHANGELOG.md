@@ -12,9 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Archive reads, writer checksums and post-write verification use the original
   file handle. The optional `legacy-mmap` feature retains `Archive::from_mmap`.
 - Added per-archive admission and per-cluster decode limits, plus Rust and C
-  range reads for large uncompressed items. Upgraded `lru` to 0.19.
-- XZ encoding uses `lzma-rust2`. XZ decoding and both Zstd directions still
-  use native libraries. [Memory-safety review](docs/memory-safety-review.md)
+  range reads for large uncompressed items. The archive cache uses standard
+  library collections and synchronization.
+- Zstandard and XZ encoding and decoding use Rust codecs, with separate
+  bounds on archive output, Zstandard history and XZ decoder memory.
+  [Codec review](docs/rust-codecs.md)
 - `zimdump dump`: entry paths from the archive are sanitized (`..` and `.`
   segments dropped), closing a path traversal that let a crafted ZIM write
   files outside `--dir`.
@@ -30,9 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `writer`: `Creator::set_streaming_encode_threshold` to override the
   256 MiB chunked-item streaming-encode cutoff (used by tests and
   memory-constrained builds).
-- `zimwriterfs`: `-x/--inflateHtml` is now implemented (gzipped `.html`
-  inputs are inflated via `flate2` before packing) instead of silently
-  doing nothing.
+- `zimwriterfs`: `-x/--inflateHtml` validates gzip members and inflates
+  gzipped `.html` inputs before packing.
+- Title fallback lookups and content counts skip retired directory markers.
+- The writer retains one open scratch file for streamed clusters on the
+  output filesystem. Concurrent writers have independent files.
 - CI: the `cffi` job now also runs `cffi_writer_smoke`, covering the
   `zimru_creator_*` C ABI.
 - `writer`: continuous encode pipeline that overlaps compression with item

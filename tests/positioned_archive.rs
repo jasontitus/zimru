@@ -222,6 +222,74 @@ fn header_title_table_can_alias_an_uncompressed_listing_blob() {
 }
 
 #[test]
+fn retired_markers_do_not_hide_live_items_in_title_fallbacks_or_counts() {
+    let tmp = TempDir::new();
+    let mut buf = [0u8; 381];
+    buf[..4].copy_from_slice(&0x044d495au32.to_le_bytes());
+    buf[4..6].copy_from_slice(&6u16.to_le_bytes());
+    buf[6..8].copy_from_slice(&1u16.to_le_bytes());
+    buf[24..28].copy_from_slice(&4u32.to_le_bytes());
+    buf[28..32].copy_from_slice(&1u32.to_le_bytes());
+    for (i, ptr) in [112u64, u64::MAX, 144, 80].into_iter().enumerate() {
+        buf[32 + i * 8..40 + i * 8].copy_from_slice(&ptr.to_le_bytes());
+    }
+    buf[64..72].fill(0xff);
+    let mimes = b"text/html\0image/png\0\0";
+    buf[80..80 + mimes.len()].copy_from_slice(mimes);
+    for (i, dirent) in [160u64, 192, 224, 256].into_iter().enumerate() {
+        buf[112 + i * 8..120 + i * 8].copy_from_slice(&dirent.to_le_bytes());
+    }
+    buf[144..152].copy_from_slice(&352u64.to_le_bytes());
+    buf[160..162].copy_from_slice(&0xfffdu16.to_le_bytes()); // retired deleted record
+    buf[163] = b'C';
+    buf[168..182].copy_from_slice(b"a-retired\0Old\0");
+    buf[195] = b'C';
+    buf[208..218].copy_from_slice(b"home\0Page\0");
+    buf[224..226].copy_from_slice(&1u16.to_le_bytes());
+    buf[227] = b'C';
+    buf[236..240].copy_from_slice(&1u32.to_le_bytes());
+    buf[240..254].copy_from_slice(b"media\0Picture\0");
+    buf[259] = b'X';
+    buf[268..272].copy_from_slice(&2u32.to_le_bytes());
+    let listing = b"listing/titleOrdered/v1\0\0";
+    buf[272..272 + listing.len()].copy_from_slice(listing);
+    buf[352] = 1; // one uncompressed cluster containing three blobs
+    for (i, offset) in [16u32, 20, 24, 28].into_iter().enumerate() {
+        buf[353 + i * 4..357 + i * 4].copy_from_slice(&offset.to_le_bytes());
+    }
+    buf[369..377].copy_from_slice(b"pageimg!");
+    buf[377..381].copy_from_slice(&1u32.to_le_bytes()); // only the article is listed
+    let modern = tmp.0.join("modern.zim");
+    fs::write(&modern, buf).unwrap();
+    let archive = Archive::open(modern).unwrap();
+    assert_eq!(archive.title_count().unwrap(), 1);
+    assert_eq!(
+        archive.get_entry_by_title("Picture").unwrap().path(),
+        "media"
+    );
+    assert_eq!(archive.article_and_media_counts().unwrap(), (1, 1));
+    assert!(matches!(
+        archive.entry_by_url_index(0),
+        Err(zimru::Error::Io(error)) if error.kind() == std::io::ErrorKind::Unsupported
+    ));
+
+    buf[6..8].fill(0); // switch to legacy namespace and full header title table
+    for namespace in [163, 195, 227] {
+        buf[namespace] = b'A';
+    }
+    buf[40..48].copy_from_slice(&304u64.to_le_bytes());
+    for index in 0..4u32 {
+        let offset = 304 + 4 * index as usize;
+        buf[offset..offset + 4].copy_from_slice(&index.to_le_bytes());
+    }
+    let legacy = tmp.0.join("legacy.zim");
+    fs::write(&legacy, buf).unwrap();
+    let archive = Archive::open(legacy).unwrap();
+    assert_eq!(archive.title_count().unwrap(), 4);
+    assert_eq!(archive.article_and_media_counts().unwrap(), (1, 1));
+}
+
+#[test]
 fn iterator_setup_errors_are_yielded_once_with_an_exact_size_hint() {
     let tmp = TempDir::new();
     let path = tmp.0.join("long-url.zim");

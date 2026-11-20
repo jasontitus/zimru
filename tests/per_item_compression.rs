@@ -37,7 +37,7 @@ fn tmp_path(tag: &str) -> PathBuf {
 /// the test brittle to encode order.
 fn cluster_map(a: &Archive) -> HashMap<String, u32> {
     let mut m = HashMap::new();
-    for path in ["home", "blob.bin", "huge.bin"] {
+    for path in ["home", "blob.bin", "huge.bin", "streamed.txt"] {
         if let Ok(e) = a.get_entry_by_path(path) {
             if let Ok(item) = e.get_item(true) {
                 m.insert(path.to_string(), item.cluster_index());
@@ -128,9 +128,9 @@ fn compress_true_honours_creator_default() {
 
 #[test]
 fn streaming_raw_passthrough_for_huge_uncompressed_items() {
-    // Exercise the raw streaming route with a small test payload.
-
-    let out = tmp_path("chunked-raw");
+    // Exercise the raw and compressed streaming routes in one scratch file.
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("mixed-streams.zim");
     let mut c = Creator::new();
     c.set_compression(Compression::Zstd);
     c.set_cluster_strategy(ClusterStrategy::ByMime);
@@ -152,18 +152,38 @@ fn streaming_raw_passthrough_for_huge_uncompressed_items() {
     }
     c.end_chunked_item().unwrap();
 
-    // Sibling compressed item to confirm both still coexist.
+    let encoded = vec![b'Z'; 7 * 1024];
+    c.begin_chunked_item(
+        None,
+        "streamed.txt".into(),
+        "Encoded".into(),
+        "text/plain".into(),
+        Some(encoded.len() as u64),
+        Some(true),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    c.chunked_item_chunk(&encoded).unwrap();
+    c.end_chunked_item().unwrap();
+
+    // A regular compressed item also uses the independent cluster pipeline.
     c.add_item(Item::html("home", "Home", "<h1>Hi</h1>"));
     c.finish_writing().expect("finish_writing");
 
     let a = Archive::open(&out).expect("reopen");
     assert_eq!(a.get_bytes("huge.bin").unwrap(), body);
+    assert_eq!(a.get_bytes("streamed.txt").unwrap(), encoded);
     assert_eq!(a.get_text("home").unwrap(), "<h1>Hi</h1>");
 
     let map = cluster_map(&a);
     assert_eq!(
         a.cluster(map["huge.bin"]).unwrap().compression(),
         Compression::None
+    );
+    assert_eq!(
+        a.cluster(map["streamed.txt"]).unwrap().compression(),
+        Compression::Zstd
     );
     assert_eq!(
         a.cluster(map["home"]).unwrap().compression(),

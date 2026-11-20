@@ -29,7 +29,7 @@ mod zstd;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom, Write as _};
+use std::io::{self, Read, Seek, SeekFrom, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -392,23 +392,21 @@ enum ChunkedInFlight {
     StreamingZstd {
         meta: ChunkedMeta,
         encoder: zstd::Encoder<File>,
-        temp_path: TempPath,
+        scratch_offset: u64,
         cluster_idx: u32,
         bytes_written: u64,
         expected_size: u64,
         mime_idx: u16,
     },
-    /// Streaming raw: chunks pass straight through to a per-item temp
-    /// file with no encoder. Same finalize-splice contract as
-    /// `StreamingZstd` (cluster slot allocated at `begin`, temp file
-    /// concatenated into the main output in `cluster_idx` order at
-    /// finalize). Used when an item has `compress: Some(false)`
+    /// Streaming raw: chunks pass straight through to the scratch file
+    /// with no encoder. It uses the same finalize-splice contract as
+    /// `StreamingZstd`. Used when an item has `compress: Some(false)`
     /// (or the Creator default is `Compression::None`); the cluster
     /// header is written with `info_byte = 1` (raw, type-1).
     StreamingRaw {
         meta: ChunkedMeta,
         temp_file: File,
-        temp_path: TempPath,
+        scratch_offset: u64,
         cluster_idx: u32,
         bytes_written: u64,
         expected_size: u64,
@@ -419,23 +417,7 @@ enum ChunkedInFlight {
 /// A finished cluster awaiting its final on-disk position.
 struct StreamedCluster {
     index: u32,
-    path: TempPath,
     bytes: u64,
-}
-
-/// Owns cleanup on success, errors, and thread unwinding.
-pub(crate) struct TempPath(std::path::PathBuf);
-
-impl AsRef<Path> for TempPath {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 /// A queued cluster and its byte-budget reservation. Sequence is local to
@@ -1426,7 +1408,9 @@ struct Streamer {
     // encoder owns it.
     in_flight: Option<ChunkedInFlight>,
 
-    /// Completed scratch files, in allocation order (one open item at a time).
+    /// The scratch file contains completed clusters in allocation order. One
+    /// in-flight item temporarily owns the file while it appends its cluster.
+    streamed_data: Option<File>,
     streamed_clusters: Vec<StreamedCluster>,
 
     /// The continuous encode pipeline, if running. While it runs it
@@ -1498,6 +1482,7 @@ impl Streamer {
         self.pipeline.take();
         self.file.take();
         self.in_flight.take();
+        self.streamed_data.take();
         self.streamed_clusters.clear();
     }
 
@@ -1720,6 +1705,7 @@ impl Streamer {
             metadata: Vec::new(),
             illustrations: Vec::new(),
             in_flight: None,
+            streamed_data: None,
             streamed_clusters: Vec::new(),
             pipeline: None,
             started: Instant::now(),
@@ -1735,6 +1721,7 @@ impl Streamer {
     /// bin-packer (where it joins a bucket of compatible-compression
     /// items).
     fn begin_chunked_item(&mut self, meta: ChunkedMeta, expected_size: Option<u64>) -> Result<()> {
+        self.ensure_writable()?;
         if self.in_flight.is_some() {
             return Err(Error::Io(std::io::Error::other(
                 "begin_chunked_item: another chunked item is already in flight",
@@ -1760,7 +1747,7 @@ impl Streamer {
             // Allocate cluster_idx now (placeholder offset filled in
             // at finalize, when we splice the temp file's bytes into
             // the main output). No need to drain or flush anything
-            // here: the streaming target is the per-item temp file,
+            // here: the streaming target is the retained scratch file,
             // so the in-flight buckets / encode pipeline can keep
             // doing whatever they were doing — they write to
             // `self.file`, we write somewhere else.
@@ -1786,75 +1773,60 @@ impl Streamer {
             // the extended bit when blob offsets need 8 bytes.
             let info_byte: u8 = if stream_zstd { 5 } else { 1 } | if extended_4 { 0x10 } else { 0 };
 
-            // The streaming item writes its own scratch file, so the regular
-            // cluster pipeline can keep writing to the main output.
-            //
-            // The scratch file lives next to the output, NOT in
-            // `std::env::temp_dir()`: streamed items are ≥256 MiB by
-            // definition and `/tmp` is commonly a RAM-backed tmpfs,
-            // so multi-GB items could exhaust memory there. Sharing
-            // the output's filesystem also lets the finalize splice
-            // use an in-kernel `copy_file_range(2)` instead of a
-            // cross-device read/write bounce.
-            let temp_dir = match self.output_path.parent() {
-                // `parent()` of a bare filename is the empty path —
-                // normalise that to the cwd so the join stays valid.
-                Some(p) if p.as_os_str().is_empty() => std::path::PathBuf::from("."),
-                Some(p) => p.to_path_buf(),
-                None => std::env::temp_dir(),
+            // Use one unnamed scratch file on the output filesystem for the
+            // whole build. The pipeline can write to the output concurrently.
+            // Large streamed articles won't consume the system temp volume.
+            let scratch_item = (|| -> Result<ChunkedInFlight> {
+                let mut temp_file = match self.streamed_data.take() {
+                    Some(file) => file,
+                    None => {
+                        let dir = self
+                            .output_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        tempfile::tempfile_in(dir)?
+                    }
+                };
+                let scratch_offset = temp_file.stream_position()?;
+                temp_file.write_all(&[info_byte])?;
+                if stream_zstd {
+                    let mut encoder = zstd::Encoder::new(
+                        temp_file,
+                        header_len + expected,
+                        zstd_level(self.compression_level),
+                        rayon::current_num_threads(),
+                    )?;
+                    encoder.write_all(&header)?;
+                    Ok(ChunkedInFlight::StreamingZstd {
+                        meta,
+                        encoder,
+                        scratch_offset,
+                        cluster_idx,
+                        bytes_written: 0,
+                        expected_size: expected,
+                        mime_idx,
+                    })
+                } else {
+                    temp_file.write_all(&header)?;
+                    Ok(ChunkedInFlight::StreamingRaw {
+                        meta,
+                        temp_file,
+                        scratch_offset,
+                        cluster_idx,
+                        bytes_written: 0,
+                        expected_size: expected,
+                        mime_idx,
+                    })
+                }
+            })();
+            self.in_flight = match scratch_item {
+                Ok(item) => Some(item),
+                Err(error) => {
+                    self.abort();
+                    return Err(error);
+                }
             };
-            let temp_path = temp_dir.join(format!(
-                ".zimru-stream-{}-{}-{}.tmp",
-                std::process::id(),
-                cluster_idx,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            let mut tmp_file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)?;
-            let temp_path = TempPath(temp_path);
-            tmp_file.write_all(&[info_byte])?;
-
-            if stream_zstd {
-                let mut encoder = zstd::Encoder::new(
-                    tmp_file,
-                    header_len + expected,
-                    zstd_level(self.compression_level),
-                    rayon::current_num_threads(),
-                )?;
-                encoder.write_all(&header)?;
-
-                self.in_flight = Some(ChunkedInFlight::StreamingZstd {
-                    meta,
-                    encoder,
-                    temp_path,
-                    cluster_idx,
-                    bytes_written: 0,
-                    expected_size: expected,
-                    mime_idx,
-                });
-            } else {
-                // Raw passthrough — write the ptr table directly into
-                // the temp file, then accept chunks straight to disk
-                // until expected_size is met.
-                tmp_file.write_all(&header).map_err(|e| {
-                    Error::Io(std::io::Error::other(format!("raw header write: {e}")))
-                })?;
-                self.in_flight = Some(ChunkedInFlight::StreamingRaw {
-                    meta,
-                    temp_file: tmp_file,
-                    temp_path,
-                    cluster_idx,
-                    bytes_written: 0,
-                    expected_size: expected,
-                    mime_idx,
-                });
-            }
             self.cluster_offsets.push(0);
             self.stats.items_streamed += 1;
             self.stats.raw_bytes_total += expected;
@@ -1978,7 +1950,7 @@ impl Streamer {
                 )));
             }
         }
-        let (meta, file, temp_path, cluster_idx, mime_idx) = match self.in_flight.take() {
+        let (meta, file, scratch_offset, cluster_idx, mime_idx) = match self.in_flight.take() {
             None => {
                 return Err(Error::Io(std::io::Error::other(
                     "end_chunked_item: no item in flight",
@@ -2001,22 +1973,34 @@ impl Streamer {
             Some(ChunkedInFlight::StreamingZstd {
                 meta,
                 encoder,
-                temp_path,
+                scratch_offset,
                 cluster_idx,
                 mime_idx,
                 ..
-            }) => (meta, encoder.finish(), temp_path, cluster_idx, mime_idx),
+            }) => (
+                meta,
+                encoder.finish(),
+                scratch_offset,
+                cluster_idx,
+                mime_idx,
+            ),
             Some(ChunkedInFlight::StreamingRaw {
                 meta,
                 temp_file,
-                temp_path,
+                scratch_offset,
                 cluster_idx,
                 mime_idx,
                 ..
-            }) => (meta, Ok(temp_file), temp_path, cluster_idx, mime_idx),
+            }) => (meta, Ok(temp_file), scratch_offset, cluster_idx, mime_idx),
         };
-        let bytes = match file.and_then(|f| f.metadata()) {
-            Ok(metadata) => metadata.len(),
+        let (file, bytes) = match file.and_then(|mut file| {
+            let bytes = file
+                .stream_position()?
+                .checked_sub(scratch_offset)
+                .ok_or_else(|| io::Error::other("streamed cluster moved before its start"))?;
+            Ok((file, bytes))
+        }) {
+            Ok(completed) => completed,
             Err(error) => {
                 self.abort();
                 return Err(error.into());
@@ -2037,9 +2021,9 @@ impl Streamer {
         });
         self.streamed_clusters.push(StreamedCluster {
             index: cluster_idx,
-            path: temp_path,
             bytes,
         });
+        self.streamed_data = Some(file);
         Ok(())
     }
 
@@ -2050,10 +2034,19 @@ impl Streamer {
         // handle for the finalize steps that follow.
         self.shutdown_pipeline()?;
         let phase_start = Instant::now();
+        let Some(mut source) = self.streamed_data.take() else {
+            if self.streamed_clusters.is_empty() {
+                return Ok(());
+            }
+            return Err(io::Error::other("streamed cluster scratch file unavailable").into());
+        };
+        source.seek(SeekFrom::Start(0))?;
         for cluster in std::mem::take(&mut self.streamed_clusters) {
             self.cluster_offsets[cluster.index as usize] = self.file_pos;
-            let mut source = File::open(&cluster.path)?;
-            let copied = std::io::copy(&mut source, self.file_mut()?)?;
+            let copied = io::copy(
+                &mut Read::take(&mut source, cluster.bytes),
+                self.file_mut()?,
+            )?;
             if copied != cluster.bytes {
                 return Err(Error::Io(std::io::Error::other(
                     "streamed cluster size changed",
@@ -2062,6 +2055,9 @@ impl Streamer {
             self.file_pos += copied;
             self.stats.clusters_streamed += 1;
             self.stats.bytes_clusters_written += copied;
+        }
+        if source.stream_position()? != source.metadata()?.len() {
+            return Err(io::Error::other("unexpected data after streamed clusters").into());
         }
         self.stats.streaming_encode += phase_start.elapsed();
         Ok(())
@@ -3081,10 +3077,6 @@ mod tests {
             .unwrap();
         creator.chunked_item_chunk(b"done").unwrap();
         creator.end_chunked_item().unwrap();
-        let completed = creator.stream.as_ref().unwrap().streamed_clusters[0]
-            .path
-            .0
-            .clone();
         creator
             .begin_chunked_item(
                 None,
@@ -3095,19 +3087,17 @@ mod tests {
                 None,
             )
             .unwrap();
-        let Some(ChunkedInFlight::StreamingRaw {
-            temp_file,
-            temp_path,
-            ..
-        }) = creator.stream.as_mut().unwrap().in_flight.as_mut()
+        let Some(ChunkedInFlight::StreamingRaw { temp_file, .. }) =
+            creator.stream.as_mut().unwrap().in_flight.as_mut()
         else {
             panic!("expected a streamed raw item");
         };
-        let pending = temp_path.0.clone();
-        *temp_file = File::open(temp_path.as_ref()).unwrap();
+        *temp_file = File::open(&path).unwrap();
         assert!(creator.chunked_item_chunk(b"data").is_err());
-        assert!(!pending.exists());
-        assert!(!completed.exists());
+        let stream = creator.stream.as_ref().unwrap();
+        assert!(stream.in_flight.is_none());
+        assert!(stream.streamed_data.is_none());
+        assert!(stream.streamed_clusters.is_empty());
         assert!(creator.end_chunked_item().is_err());
         assert!(creator.finish_writing().is_err());
         std::fs::remove_file(path).unwrap();

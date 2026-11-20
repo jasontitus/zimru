@@ -1027,6 +1027,7 @@ dependencies = [
  "rayon",
  "rustix",
  "sigpipe",
+ "tempfile",
  "thiserror 2.0.21",
  "xz2",
  "zstd",

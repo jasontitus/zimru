@@ -1,6 +1,6 @@
 [package]
 name = "zimru"
-# This private branch depends on an in-tree codec fork with a distinct API.
+# This crate depends on an in-tree codec fork with a distinct API.
 publish = false
 version = "0.1.0"
 edition = "2021"
@@ -25,7 +25,7 @@ cli = ["parallel", "dep:sigpipe"]
 # Enable the ZIM file writer (`zimru::writer::Creator`) and the
 # `zimrecreate` / `zimwriterfs` binaries. With default features disabled
 # the crate is reader-only. miniz_oxide backs `zimwriterfs -x/--inflateHtml`.
-writer = ["dep:miniz_oxide", "lzma-rust2/encoder", "dep:parking_lot", "parallel"]
+writer = ["dep:miniz_oxide", "lzma-rust2/encoder", "dep:parking_lot", "dep:tempfile", "parallel"]
 # Compile the `extern "C"` API surface (`zimru::cffi`) and emit the
 # generated `include/zimru.h` from build.rs. Required when consuming
 # zimru as a `cdylib` / `staticlib` from C, C++, or other FFI callers.
@@ -93,6 +93,7 @@ rayon = { version = "1", optional = true }
 thiserror = "2"
 # The optional writer uses a condition variable for its byte budget.
 parking_lot = { version = "0.12", optional = true }
+tempfile = { version = "3.27", optional = true }
 # Pure-Rust gzip (miniz_oxide backend) for `zimwriterfs --inflateHtml`.
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"], optional = true }
 

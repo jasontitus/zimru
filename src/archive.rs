@@ -684,8 +684,8 @@ impl Archive {
     }
 
     /// Count "articles" (mimetype starts with `text/html`) and "media"
-    /// (any other non-redirect item) for catalog purposes. Redirects
-    /// don't count toward either total. Result is cached.
+    /// (any other non-redirect item) for catalog purposes. Redirects and
+    /// retired directory markers don't count toward either total. Result is cached.
     ///
     /// On modern (new-namespace) archives all user content lives under
     /// `C/`, so this walks just that range. On legacy archives the user
@@ -708,21 +708,20 @@ impl Archive {
         let mut articles: u64 = 0;
         let mut media: u64 = 0;
         for idx in range {
-            let entry = self.entry_by_url_index(idx)?;
+            let DirectoryRecord::Entry(Dirent::Article(article)) = self.directory_record(idx)?
+            else {
+                continue;
+            };
             if !new_scheme {
-                let ns = entry.namespace();
+                let ns = article.namespace;
                 if ns == NS_METADATA || ns == NS_INDEX {
                     continue;
                 }
             }
-            let mime_idx = match entry.dirent() {
-                crate::Dirent::Article(a) => a.mimetype,
-                crate::Dirent::Redirect(_) => continue,
-            };
             let is_article = self
                 .core
                 .mimes
-                .get(mime_idx)
+                .get(article.mimetype)
                 .map(|m| m.starts_with("text/html"))
                 .unwrap_or(false);
             if is_article {
@@ -892,8 +891,9 @@ impl Archive {
             return Err(Error::EntryNotFound);
         }
         for i in 0..n {
-            let off = self.url_pointer(i)?;
-            let d = self.dirent(off)?;
+            let DirectoryRecord::Entry(d) = self.directory_record(i)? else {
+                continue;
+            };
             if d.namespace() == ns && d.title() == title {
                 return Ok(Entry {
                     archive: self.clone(),
