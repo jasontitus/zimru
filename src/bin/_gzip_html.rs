@@ -62,10 +62,7 @@ pub(super) fn inflate_gzip(input: &[u8]) -> io::Result<Vec<u8>> {
     inflate_gzip_with_limit(input, MAX_INFLATED_HTML_BYTES)
 }
 
-fn inflate_gzip_with_limit(
-    mut input: &[u8],
-    max_output_bytes: usize,
-) -> io::Result<Vec<u8>> {
+fn inflate_gzip_with_limit(mut input: &[u8], max_output_bytes: usize) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut scratch = [0u8; 8192];
     let mut state = InflateState::new_boxed(DataFormat::Raw);

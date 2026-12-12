@@ -267,8 +267,14 @@ fn spawned_xapianbuilder_failure_aborts_build_without_partial_zim() {
     write_minimal_corpus(&html_dir);
 
     for (name, script) in [
-        ("nonzero", "#!/bin/sh\ncat >/dev/null\necho 'boom' >&2\nexit 1\n"),
-        ("empty_output", "#!/bin/sh\ncat >/dev/null\n: > \"$5\"\nexit 0\n"),
+        (
+            "nonzero",
+            "#!/bin/sh\ncat >/dev/null\necho 'boom' >&2\nexit 1\n",
+        ),
+        (
+            "empty_output",
+            "#!/bin/sh\ncat >/dev/null\n: > \"$5\"\nexit 0\n",
+        ),
     ] {
         let helper = dir.join(format!("helper-{name}.sh"));
         std::fs::write(&helper, script).unwrap();

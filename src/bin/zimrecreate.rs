@@ -127,7 +127,9 @@ fn main() -> ExitCode {
                 match raw.parse::<i32>() {
                     Ok(n) => compression_level = Some(n),
                     Err(_) => {
-                        eprintln!("zimrecreate: --compression-level requires an integer; got `{raw}`");
+                        eprintln!(
+                            "zimrecreate: --compression-level requires an integer; got `{raw}`"
+                        );
                         return ExitCode::from(2);
                     }
                 }

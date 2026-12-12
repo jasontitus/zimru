@@ -2173,10 +2173,7 @@ impl Streamer {
         let body = item.content;
         let body_len = body.len();
         self.stats.items_buffered += 1;
-        self.stats.raw_bytes_total = self
-            .stats
-            .raw_bytes_total
-            .saturating_add(body_len as u64);
+        self.stats.raw_bytes_total = self.stats.raw_bytes_total.saturating_add(body_len as u64);
         let comp = effective_compression(self.compression, item.compress, item.namespace);
         // Take the scratch buffer out of `self` so composing the key can
         // borrow it while the rest of `self` stays free for the calls
@@ -3134,7 +3131,10 @@ mod tests {
             .try_add_item(Item::text("next", "", b"body"))
             .is_err());
         assert!(creator.finish_writing().is_err());
-        assert!(!path.exists(), "failed build must not leave a partial file at target path");
+        assert!(
+            !path.exists(),
+            "failed build must not leave a partial file at target path"
+        );
     }
 
     #[test]
@@ -3180,7 +3180,10 @@ mod tests {
         assert!(stream.streamed_clusters.is_empty());
         assert!(creator.end_chunked_item().is_err());
         assert!(creator.finish_writing().is_err());
-        assert!(!path.exists(), "failed build must not leave a partial file at target path");
+        assert!(
+            !path.exists(),
+            "failed build must not leave a partial file at target path"
+        );
     }
 
     #[test]
@@ -3207,7 +3210,10 @@ mod tests {
             .try_add_item(Item::text("retry", "", b"data"))
             .is_err());
         assert!(creator.finish_writing().is_err());
-        assert!(!path.exists(), "failed build must not leave a partial file at target path");
+        assert!(
+            !path.exists(),
+            "failed build must not leave a partial file at target path"
+        );
     }
 
     #[test]

@@ -252,7 +252,10 @@ impl IndexHelper {
                     if explicit_or_env {
                         return Err(zimru::Error::Io(std::io::Error::new(
                             e.kind(),
-                            format!("xapianbuilder fulltext spawn failed ({}): {e}", bin.display()),
+                            format!(
+                                "xapianbuilder fulltext spawn failed ({}): {e}",
+                                bin.display()
+                            ),
                         )));
                     }
                     eprintln!(

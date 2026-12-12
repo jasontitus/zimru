@@ -186,7 +186,9 @@ fn main() -> ExitCode {
                 match raw.parse::<usize>().ok().filter(|&n| n >= 1) {
                     Some(n) => o.threads = Some(n),
                     None => {
-                        eprintln!("zimwriterfs: `{flag}` requires a positive thread count; got `{raw}`");
+                        eprintln!(
+                            "zimwriterfs: `{flag}` requires a positive thread count; got `{raw}`"
+                        );
                         return ExitCode::from(2);
                     }
                 }

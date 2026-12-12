@@ -266,10 +266,14 @@ impl TitleOrder {
             return Err(Error::BadTitleIndex(row, self.count()));
         }
         match self {
-            Self::Direct { offset, .. } => archive
-                .core
-                .storage
-                .parse_with(offset + u64::from(row) * 4, access, |bytes| raw::u32_at(bytes, 0)),
+            Self::Direct { offset, .. } => {
+                archive
+                    .core
+                    .storage
+                    .parse_with(offset + u64::from(row) * 4, access, |bytes| {
+                        raw::u32_at(bytes, 0)
+                    })
+            }
             Self::Decoded(ids) => Ok(ids[row as usize]),
         }
     }
@@ -2145,10 +2149,12 @@ impl Item {
             }
         }
         let max_bytes = crate::cluster::addressable_limit(
-            self.archive.core.cluster_limits.map_or(
-                crate::cluster::MAX_EXTENDED_CLUSTER_BYTES,
-                |p| crate::cluster::MAX_EXTENDED_CLUSTER_BYTES.min(p.max_decoded_bytes),
-            ),
+            self.archive
+                .core
+                .cluster_limits
+                .map_or(crate::cluster::MAX_EXTENDED_CLUSTER_BYTES, |p| {
+                    crate::cluster::MAX_EXTENDED_CLUSTER_BYTES.min(p.max_decoded_bytes)
+                }),
         );
         if direct.size > max_bytes {
             return Err(Error::Truncated(direct.size));

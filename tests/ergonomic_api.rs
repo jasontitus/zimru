@@ -509,7 +509,11 @@ fn uncompressed_item_bytes_and_text_bypass_cluster_cache() {
     );
     assert!(matches!(
         a.blob_direct_access(0, 999),
-        Err(Error::BadBlobIndex { cluster: 0, blob: 999, .. })
+        Err(Error::BadBlobIndex {
+            cluster: 0,
+            blob: 999,
+            ..
+        })
     ));
     let _ = std::fs::remove_file(p);
 }
@@ -524,8 +528,13 @@ fn setting_cluster_cache_max_bytes_to_zero_evicts_all_cached_clusters() {
     let _ = std::fs::remove_file(&p);
     let mut c = Creator::new();
     c.set_compression(Compression::Zstd);
-    c.try_add_item(Item::new("alpha", "Alpha", "text/plain", b"alpha payload".to_vec()))
-        .unwrap();
+    c.try_add_item(Item::new(
+        "alpha",
+        "Alpha",
+        "text/plain",
+        b"alpha payload".to_vec(),
+    ))
+    .unwrap();
     c.write_to(&p).unwrap();
 
     let a = Archive::open(&p).unwrap();

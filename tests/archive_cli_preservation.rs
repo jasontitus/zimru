@@ -495,7 +495,12 @@ fn clis_reject_invalid_numeric_and_extra_arguments_with_exit_code_2() {
         (env!("CARGO_BIN_EXE_zimwriterfs"), vec!["--title"]),
         (
             env!("CARGO_BIN_EXE_zimrecreate"),
-            vec![source.to_str().unwrap(), dest.to_str().unwrap(), "--threads", "0"],
+            vec![
+                source.to_str().unwrap(),
+                dest.to_str().unwrap(),
+                "--threads",
+                "0",
+            ],
         ),
         (
             env!("CARGO_BIN_EXE_zimrecreate"),
@@ -508,7 +513,11 @@ fn clis_reject_invalid_numeric_and_extra_arguments_with_exit_code_2() {
         ),
         (
             env!("CARGO_BIN_EXE_zimrecreate"),
-            vec![source.to_str().unwrap(), dest.to_str().unwrap(), "extra.zim"],
+            vec![
+                source.to_str().unwrap(),
+                dest.to_str().unwrap(),
+                "extra.zim",
+            ],
         ),
         (
             env!("CARGO_BIN_EXE_zimcheck"),
