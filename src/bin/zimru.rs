@@ -41,6 +41,10 @@ fn main() -> ExitCode {
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
+        Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput => {
+            eprintln!("zimru: {io_err}");
+            ExitCode::from(2)
+        }
         Err(e) => {
             eprintln!("zimru: {e}");
             ExitCode::FAILURE
@@ -63,7 +67,7 @@ fn usage() {
 }
 
 fn cmd_info(args: &[String]) -> Result<(), Error> {
-    let path = args.first().ok_or_else(io_arg)?;
+    let path = single_file_arg(args, "info")?;
     let arc = Archive::open(path)?;
     let h = arc.header();
     println!("file:           {path}");
@@ -103,17 +107,33 @@ fn cmd_info(args: &[String]) -> Result<(), Error> {
 
 fn cmd_list(args: &[String], by_title: bool) -> Result<(), Error> {
     let path = args.first().ok_or_else(io_arg)?;
+    if path.starts_with('-') {
+        return Err(bad_arg(format!("expected <file>, got option `{path}`")));
+    }
     let mut limit: Option<usize> = Some(50);
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--limit" {
-            limit = args.get(i + 1).and_then(|x| x.parse().ok());
-            i += 2;
-        } else if args[i] == "--all" {
+        let arg = args[i].as_str();
+        if arg == "--limit" || arg.starts_with("--limit=") {
+            let raw = if let Some(rest) = arg.strip_prefix("--limit=") {
+                i += 1;
+                rest
+            } else {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(bad_arg("`--limit` requires a non-negative integer"));
+                };
+                i += 2;
+                val.as_str()
+            };
+            let parsed = raw
+                .parse::<usize>()
+                .map_err(|_| bad_arg(format!("invalid `--limit` value `{raw}`")))?;
+            limit = Some(parsed);
+        } else if arg == "--all" {
             limit = None;
             i += 1;
         } else {
-            i += 1;
+            return Err(bad_arg(format!("unknown argument `{arg}`")));
         }
     }
     let arc = Archive::open(path)?;
@@ -145,6 +165,12 @@ fn cmd_list(args: &[String], by_title: bool) -> Result<(), Error> {
 
 fn cmd_meta(args: &[String]) -> Result<(), Error> {
     let path = args.first().ok_or_else(io_arg)?;
+    if path.starts_with('-') {
+        return Err(bad_arg(format!("expected <file>, got option `{path}`")));
+    }
+    if let Some(extra) = args.get(2) {
+        return Err(bad_arg(format!("unexpected argument `{extra}`")));
+    }
     let arc = Archive::open(path)?;
     if let Some(key) = args.get(1) {
         let bytes = arc.get_metadata(key)?;
@@ -159,7 +185,13 @@ fn cmd_meta(args: &[String]) -> Result<(), Error> {
 
 fn cmd_get(args: &[String]) -> Result<(), Error> {
     let path = args.first().ok_or_else(io_arg)?;
+    if path.starts_with('-') {
+        return Err(bad_arg(format!("expected <file>, got option `{path}`")));
+    }
     let want = args.get(1).ok_or_else(io_arg)?;
+    if let Some(extra) = args.get(2) {
+        return Err(bad_arg(format!("unexpected argument `{extra}`")));
+    }
     let arc = Archive::open(path)?;
     let entry = if let Some((ns, rest)) = ns_split(want) {
         arc.entry_by_ns_path(ns, rest)?
@@ -183,7 +215,7 @@ fn ns_split(path: &str) -> Option<(u8, &str)> {
 }
 
 fn cmd_check(args: &[String]) -> Result<(), Error> {
-    let path = args.first().ok_or_else(io_arg)?;
+    let path = single_file_arg(args, "check")?;
     let arc = Archive::open(path)?;
     if !arc.has_checksum() {
         println!("no checksum present");
@@ -199,6 +231,9 @@ fn cmd_check(args: &[String]) -> Result<(), Error> {
 
 fn cmd_readall(args: &[String]) -> Result<(), Error> {
     let path = args.first().ok_or_else(io_arg)?;
+    if path.starts_with('-') {
+        return Err(bad_arg(format!("expected <file>, got option `{path}`")));
+    }
     let mut hash_md5 = false;
     let mut quiet = false;
     let mut content_md5 = false;
@@ -207,7 +242,7 @@ fn cmd_readall(args: &[String]) -> Result<(), Error> {
             "--md5" => hash_md5 = true,
             "--content-md5" => content_md5 = true,
             "--quiet" | "-q" => quiet = true,
-            _ => {}
+            other => return Err(bad_arg(format!("unknown argument `{other}`"))),
         }
     }
     let arc = Archive::open(path)?;
@@ -311,7 +346,7 @@ fn hash_field(h: &mut md5::Context, value: &[u8]) {
 }
 
 fn cmd_mimes(args: &[String]) -> Result<(), Error> {
-    let path = args.first().ok_or_else(io_arg)?;
+    let path = single_file_arg(args, "mimes")?;
     let arc = Archive::open(path)?;
     for (i, m) in arc.mime_list().iter().enumerate() {
         println!("{:>4}  {m}", i);
@@ -319,11 +354,27 @@ fn cmd_mimes(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
+fn single_file_arg<'a>(args: &'a [String], subcommand: &str) -> Result<&'a str, Error> {
+    let path = args.first().ok_or_else(io_arg)?;
+    if path.starts_with('-') {
+        return Err(bad_arg(format!(
+            "`{subcommand}` expected <file>, got option `{path}`"
+        )));
+    }
+    if let Some(extra) = args.get(1) {
+        return Err(bad_arg(format!(
+            "`{subcommand}` unexpected argument `{extra}`"
+        )));
+    }
+    Ok(path.as_str())
+}
+
+fn bad_arg(msg: impl Into<String>) -> Error {
+    Error::Io(io::Error::new(io::ErrorKind::InvalidInput, msg.into()))
+}
+
 fn io_arg() -> Error {
-    Error::Io(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "missing argument",
-    ))
+    bad_arg("missing argument")
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

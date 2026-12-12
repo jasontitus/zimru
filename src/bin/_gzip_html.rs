@@ -7,6 +7,10 @@ use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
 const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 
+/// Upper bound on decompressed HTML output from `--inflateHtml` (256 MiB) so a
+/// hostile or corrupted `.html` gzip bomb cannot exhaust host memory.
+const MAX_INFLATED_HTML_BYTES: usize = 256 * 1024 * 1024;
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -54,7 +58,14 @@ fn header(input: &mut &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn inflate_gzip(mut input: &[u8]) -> io::Result<Vec<u8>> {
+pub(super) fn inflate_gzip(input: &[u8]) -> io::Result<Vec<u8>> {
+    inflate_gzip_with_limit(input, MAX_INFLATED_HTML_BYTES)
+}
+
+fn inflate_gzip_with_limit(
+    mut input: &[u8],
+    max_output_bytes: usize,
+) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut scratch = [0u8; 8192];
     let mut state = InflateState::new_boxed(DataFormat::Raw);
@@ -68,6 +79,13 @@ pub(super) fn inflate_gzip(mut input: &[u8]) -> io::Result<Vec<u8>> {
                 .status
                 .map_err(|_| invalid("invalid gzip deflate stream"))?;
             input = &input[result.bytes_consumed..];
+            let new_len = out
+                .len()
+                .checked_add(result.bytes_written)
+                .ok_or_else(|| invalid("inflated gzip HTML exceeds maximum size"))?;
+            if new_len > max_output_bytes {
+                return Err(invalid("inflated gzip HTML exceeds maximum size"));
+            }
             out.try_reserve(result.bytes_written)
                 .map_err(io::Error::other)?;
             let bytes = &scratch[..result.bytes_written];
@@ -88,5 +106,22 @@ pub(super) fn inflate_gzip(mut input: &[u8]) -> io::Result<Vec<u8>> {
             return Ok(out);
         }
         state.reset(DataFormat::Raw);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inflate_gzip_enforces_output_limit() {
+        // Two valid gzip members decoded in zimwriterfs_e2e total 40 bytes.
+        let member = b"\x1f\x8b\x08\0\0\0\0\0\0\x03\xb3\x29\xb0\x0b\x4e\x4d\xce\xcf\
+                       \x4b\x51\xc8\x4d\xcd\x4d\x4a\x2d\xd2\xb3\xd1\x2f\xb0\x03\x00\
+                       \x82\x12\xf0\xbf\x15\0\0\0";
+        assert_eq!(inflate_gzip_with_limit(member, 21).unwrap().len(), 21);
+        let err = inflate_gzip_with_limit(member, 20).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("exceeds maximum size"));
     }
 }

@@ -21,16 +21,23 @@ fn manifest_dir() -> PathBuf {
 }
 
 fn target_dir() -> PathBuf {
-    // Cargo may place a test in deps/ or under build/<crate>/<hash>/out/.
-    // The built CLI gives us the actual profile directory in either layout.
+    // Cargo places the fresh top-level cdylib in `target/<profile>/`, while older
+    // Cargo builds or intermediate artifacts may leave a stale file in `deps/`.
+    // Pick the directory whose dylib has the newest mtime.
     let profile = Path::new(env!("CARGO_BIN_EXE_zimru"))
         .parent()
         .expect("CLI executable has no parent");
     let deps = profile.join("deps");
-    if deps.join(dylib_name()).is_file() {
-        deps
-    } else {
-        profile.to_path_buf()
+    let mtime = |dir: &Path| {
+        std::fs::metadata(dir.join(dylib_name()))
+            .and_then(|m| m.modified())
+            .ok()
+    };
+    match (mtime(profile), mtime(&deps)) {
+        (Some(p), Some(d)) if d > p => deps,
+        (Some(_), _) => profile.to_path_buf(),
+        (None, Some(_)) => deps,
+        (None, None) => profile.to_path_buf(),
     }
 }
 

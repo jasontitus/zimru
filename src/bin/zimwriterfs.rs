@@ -65,7 +65,7 @@ struct Opts {
     verbose: bool,
     /// Cluster routing strategy: "single" (default), "mime",
     /// "extension", or "path".
-    cluster_by: Option<String>,
+    cluster_by: Option<zimru::writer::ClusterStrategy>,
     /// Soft cap on parallel-batch in-flight bytes (MiB). Zero (the
     /// default) means "saturate cores", trading higher peak RSS
     /// for higher CPU utilisation. Non-zero forces an early drain
@@ -84,7 +84,21 @@ fn main() -> ExitCode {
 
     while i < args.len() {
         let a = &args[i];
-        match split_flag(a) {
+        let (flag, inline) = split_flag(a);
+        let next_val = |inline: Option<&str>, i: &mut usize| -> Result<String, ExitCode> {
+            if let Some(v) = inline {
+                return Ok(v.to_string());
+            }
+            *i += 1;
+            match args.get(*i) {
+                Some(v) => Ok(v.clone()),
+                None => {
+                    eprintln!("zimwriterfs: option `{flag}` requires a value");
+                    Err(ExitCode::from(2))
+                }
+            }
+        };
+        match (flag, inline) {
             ("-h", _) | ("--help", _) => {
                 print_help();
                 return ExitCode::SUCCESS;
@@ -98,42 +112,147 @@ fn main() -> ExitCode {
             ("-j", _) | ("--withoutFTIndex", _) => o.without_ft_index = true,
             ("--without-indexes", _) => o.without_indexes = true,
             ("--skip-libmagic-check", _) => o.skip_libmagic = true,
-            ("-w", v) | ("--welcome", v) => o.welcome = Some(value_or_next(v, &args, &mut i)),
-            ("-I", v) | ("--illustration", v) => {
-                o.illustration = Some(PathBuf::from(value_or_next(v, &args, &mut i)))
-            }
-            ("-l", v) | ("--language", v) => o.language = Some(value_or_next(v, &args, &mut i)),
-            ("-n", v) | ("--name", v) => o.name = Some(value_or_next(v, &args, &mut i)),
-            ("-t", v) | ("--title", v) => o.title = Some(value_or_next(v, &args, &mut i)),
-            ("-d", v) | ("--description", v) => {
-                o.description = Some(value_or_next(v, &args, &mut i))
-            }
-            ("-c", v) | ("--creator", v) => o.creator = Some(value_or_next(v, &args, &mut i)),
-            ("-p", v) | ("--publisher", v) => o.publisher = Some(value_or_next(v, &args, &mut i)),
-            ("-L", v) | ("--longDescription", v) => {
-                o.long_description = Some(value_or_next(v, &args, &mut i))
-            }
+            ("-w", v) | ("--welcome", v) => match next_val(v, &mut i) {
+                Ok(val) => o.welcome = Some(val),
+                Err(code) => return code,
+            },
+            ("-I", v) | ("--illustration", v) => match next_val(v, &mut i) {
+                Ok(val) => o.illustration = Some(PathBuf::from(val)),
+                Err(code) => return code,
+            },
+            ("-l", v) | ("--language", v) => match next_val(v, &mut i) {
+                Ok(val) => o.language = Some(val),
+                Err(code) => return code,
+            },
+            ("-n", v) | ("--name", v) => match next_val(v, &mut i) {
+                Ok(val) => o.name = Some(val),
+                Err(code) => return code,
+            },
+            ("-t", v) | ("--title", v) => match next_val(v, &mut i) {
+                Ok(val) => o.title = Some(val),
+                Err(code) => return code,
+            },
+            ("-d", v) | ("--description", v) => match next_val(v, &mut i) {
+                Ok(val) => o.description = Some(val),
+                Err(code) => return code,
+            },
+            ("-c", v) | ("--creator", v) => match next_val(v, &mut i) {
+                Ok(val) => o.creator = Some(val),
+                Err(code) => return code,
+            },
+            ("-p", v) | ("--publisher", v) => match next_val(v, &mut i) {
+                Ok(val) => o.publisher = Some(val),
+                Err(code) => return code,
+            },
+            ("-L", v) | ("--longDescription", v) => match next_val(v, &mut i) {
+                Ok(val) => o.long_description = Some(val),
+                Err(code) => return code,
+            },
             ("-m", v) | ("--clusterSize", v) => {
-                o.cluster_size_kb = value_or_next(v, &args, &mut i).parse().ok()
+                let raw = match next_val(v, &mut i) {
+                    Ok(val) => val,
+                    Err(code) => return code,
+                };
+                match raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&kb| kb >= 1 && kb.checked_mul(1024).is_some())
+                {
+                    Some(kb) => o.cluster_size_kb = Some(kb),
+                    None => {
+                        eprintln!("zimwriterfs: `{flag}` requires a positive integer KiB size; got `{raw}`");
+                        return ExitCode::from(2);
+                    }
+                }
             }
             ("--compression-level", v) => {
-                o.compression_level = value_or_next(v, &args, &mut i).parse().ok()
+                let raw = match next_val(v, &mut i) {
+                    Ok(val) => val,
+                    Err(code) => return code,
+                };
+                match raw.parse::<i32>() {
+                    Ok(lvl) => o.compression_level = Some(lvl),
+                    Err(_) => {
+                        eprintln!("zimwriterfs: `{flag}` requires an integer; got `{raw}`");
+                        return ExitCode::from(2);
+                    }
+                }
             }
             ("-J", v) | ("--threads", v) => {
-                o.threads = value_or_next(v, &args, &mut i).parse().ok()
+                let raw = match next_val(v, &mut i) {
+                    Ok(val) => val,
+                    Err(code) => return code,
+                };
+                match raw.parse::<usize>().ok().filter(|&n| n >= 1) {
+                    Some(n) => o.threads = Some(n),
+                    None => {
+                        eprintln!("zimwriterfs: `{flag}` requires a positive thread count; got `{raw}`");
+                        return ExitCode::from(2);
+                    }
+                }
             }
-            ("-r", v) | ("--redirects", v) => {
-                o.redirects_file = Some(PathBuf::from(value_or_next(v, &args, &mut i)))
+            ("-r", v) | ("--redirects", v) => match next_val(v, &mut i) {
+                Ok(val) => o.redirects_file = Some(PathBuf::from(val)),
+                Err(code) => return code,
+            },
+            ("-a", v) | ("--tags", v) => match next_val(v, &mut i) {
+                Ok(val) => o.tags = Some(val),
+                Err(code) => return code,
+            },
+            ("-e", v) | ("--source", v) => match next_val(v, &mut i) {
+                Ok(val) => o.source = Some(val),
+                Err(code) => return code,
+            },
+            ("-o", v) | ("--flavour", v) => match next_val(v, &mut i) {
+                Ok(val) => o.flavour = Some(val),
+                Err(code) => return code,
+            },
+            ("-s", v) | ("--scraper", v) => match next_val(v, &mut i) {
+                Ok(val) => o.scraper = Some(val),
+                Err(code) => return code,
+            },
+            ("--cluster-by", v) => {
+                let raw = match next_val(v, &mut i) {
+                    Ok(val) => val,
+                    Err(code) => return code,
+                };
+                let strategy = match raw.as_str() {
+                    "single" | "" => zimru::writer::ClusterStrategy::Single,
+                    "mime" => zimru::writer::ClusterStrategy::ByMime,
+                    "extension" | "ext" => zimru::writer::ClusterStrategy::ByExtension,
+                    "path" | "path-segment" => zimru::writer::ClusterStrategy::ByFirstPathSegment,
+                    other => {
+                        eprintln!(
+                            "zimwriterfs: --cluster-by must be one of single|mime|extension|path; got `{other}`"
+                        );
+                        return ExitCode::from(2);
+                    }
+                };
+                o.cluster_by = Some(strategy);
             }
-            ("-a", v) | ("--tags", v) => o.tags = Some(value_or_next(v, &args, &mut i)),
-            ("-e", v) | ("--source", v) => o.source = Some(value_or_next(v, &args, &mut i)),
-            ("-o", v) | ("--flavour", v) => o.flavour = Some(value_or_next(v, &args, &mut i)),
-            ("-s", v) | ("--scraper", v) => o.scraper = Some(value_or_next(v, &args, &mut i)),
-            ("--cluster-by", v) => o.cluster_by = Some(value_or_next(v, &args, &mut i)),
-            ("--max-memory", v) => o.max_memory_mb = value_or_next(v, &args, &mut i).parse().ok(),
-            ("--xapianbuilder-path", v) => {
-                o.xapianbuilder_path = Some(PathBuf::from(value_or_next(v, &args, &mut i)))
+            ("--max-memory", v) => {
+                let raw = match next_val(v, &mut i) {
+                    Ok(val) => val,
+                    Err(code) => return code,
+                };
+                match raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&mb| mb.checked_mul(1024 * 1024).is_some())
+                {
+                    Some(mb) => o.max_memory_mb = Some(mb),
+                    None => {
+                        eprintln!(
+                            "zimwriterfs: `{flag}` requires a non-negative integer MiB budget; got `{raw}`"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
             }
+            ("--xapianbuilder-path", v) => match next_val(v, &mut i) {
+                Ok(val) => o.xapianbuilder_path = Some(PathBuf::from(val)),
+                Err(code) => return code,
+            },
             (other, _) if other.starts_with('-') => {
                 eprintln!("zimwriterfs: unknown option `{other}`");
                 return ExitCode::from(2);
@@ -197,14 +316,6 @@ fn split_flag(a: &str) -> (&str, Option<&str>) {
     (a, None)
 }
 
-fn value_or_next(v: Option<&str>, args: &[String], i: &mut usize) -> String {
-    if let Some(v) = v {
-        return v.to_string();
-    }
-    *i += 1;
-    args.get(*i).cloned().unwrap_or_default()
-}
-
 fn print_help() {
     println!(
         "Usage: zimwriterfs [mandatory arguments] [optional arguments] HTML_DIR ZIM_FILE\n\nMandatory:\n  -w/--welcome PATH      main HTML page (relative to HTML_DIR)\n  -I/--illustration PATH 48×48 PNG illustration (relative)\n  -l/--language LANG     ISO639-3 language code (e.g. eng)\n  -n/--name NAME         version-independent identifier\n  -t/--title TITLE       ZIM title\n  -d/--description TEXT  short description\n  -c/--creator AUTHOR    content creator\n  -p/--publisher PUB     ZIM creator/publisher\n\nOptional:\n  -L/--longDescription TEXT\n  -m/--clusterSize KB    cluster size in KiB (default 2048)\n  --compression-level N  compression level (zstd: 1..=22, xz: 0..=9)\n  -J/--threads N         rayon thread-pool size (default num_cpus)\n  -x/--inflateHtml       gunzip *.html files before packing\n  -j/--withoutFTIndex    don't build the fulltext index (title index still built)\n  --without-indexes      don't build the fulltext or title index\n  --xapianbuilder-path P override $PATH lookup of xapianbuilder helper\n  -r/--redirects PATH    TSV file: url\\ttitle\\ttarget_url\n  -a/--tags TAGS         semicolon-separated tags\n  -e/--source URL        source URL\n  -o/--flavour NAME      content flavour\n  -s/--scraper NAME      scraper tool name+version\n  --skip-libmagic-check  ignore libmagic; use file-extension mime detection (default in zimru)\n  -v/--verbose           print processing details\n  -V/--version           print version\n"
@@ -238,6 +349,7 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
             "output ZIM must be outside HTML_DIR",
         )));
     }
+    validate_regular_destination(zim_file)?;
     let index_tmp = make_index_tmp_dir(zim_file)?;
     let _index_tmp_cleanup = index_helper::TmpDirCleanup(index_tmp.clone());
     // Never truncate an existing output inode: it may be a hard link to an
@@ -255,22 +367,7 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
     if let Some(mb) = o.max_memory_mb {
         creator.set_max_in_flight_bytes(mb * 1024 * 1024);
     }
-    if let Some(strategy) = o.cluster_by.as_deref() {
-        let s = match strategy {
-            "single" | "" => zimru::writer::ClusterStrategy::Single,
-            "mime" => zimru::writer::ClusterStrategy::ByMime,
-            "extension" | "ext" => zimru::writer::ClusterStrategy::ByExtension,
-            "path" | "path-segment" => zimru::writer::ClusterStrategy::ByFirstPathSegment,
-            other => {
-                eprintln!(
-                    "zimwriterfs: --cluster-by must be one of single|mime|extension|path; got `{other}`"
-                );
-                return Err(zimru::Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid --cluster-by value: {other}"),
-                )));
-            }
-        };
+    if let Some(s) = o.cluster_by {
         creator.set_cluster_strategy(s);
     }
     creator.try_set_main_path(o.welcome.as_deref().unwrap())?;
@@ -301,7 +398,7 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
             o.verbose,
             !o.without_ft_index,
             true,
-        )
+        )?
     };
 
     // Mandatory metadata.
@@ -369,12 +466,14 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
     let mut count = 0usize;
 
     // Resolve MIME before choosing full HTML processing versus media streaming.
+    // Extensionless files below STREAMING_THRESHOLD_BIN defer content sniffing
+    // to the parallel Rayon `fs::read` batch so they are opened once instead of twice.
     struct PrepEntry {
         path: PathBuf,
         rel_str: String,
         size: u64,
         is_html: bool,
-        mime: String,
+        mime: Option<String>,
     }
     let (entries, symlinks) = walk_dir(html_dir)?;
     let prepped: Vec<PrepEntry> = entries
@@ -387,9 +486,11 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
                 rel.to_string_lossy().into_owned()
             };
             let size = p.metadata()?.len();
-            let mime = if p.extension().is_some() {
-                mime_for_path(&p)
-            } else {
+            let (mime, is_html) = if p.extension().is_some() {
+                let m = mime_for_path(&p);
+                let html = m.starts_with("text/html");
+                (Some(m), html)
+            } else if size >= STREAMING_THRESHOLD_BIN {
                 let mut f = fs::File::open(&p)?;
                 let mut head = [0u8; 1024];
                 let mut n = 0;
@@ -400,11 +501,14 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
                     }
                     n += read;
                 }
-                sniff_mime(&head[..n])
+                let m = sniff_mime(&head[..n])
                     .unwrap_or("application/octet-stream")
-                    .to_string()
+                    .to_string();
+                let html = m.starts_with("text/html");
+                (Some(m), html)
+            } else {
+                (None, false)
             };
-            let is_html = mime.starts_with("text/html");
             Ok::<_, std::io::Error>(PrepEntry {
                 path: p,
                 rel_str,
@@ -432,7 +536,8 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
         // Big non-HTML file → chunked-streaming path one-at-a-time.
         if !needs_full_read(e) && e.size >= STREAMING_THRESHOLD_BIN {
             let mut f = fs::File::open(&e.path)?;
-            let compress_hint = if should_compress(&e.mime) {
+            let mime = e.mime.as_deref().unwrap_or("application/octet-stream");
+            let compress_hint = if should_compress(mime) {
                 None
             } else {
                 Some(false)
@@ -447,7 +552,7 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
                 None,
                 e.rel_str.clone(),
                 e.rel_str.clone(),
-                e.mime.clone(),
+                mime.to_string(),
                 Some(e.size),
                 compress_hint,
             )?;
@@ -490,7 +595,17 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
             .par_iter()
             .map(|e| -> Result<ReadyItem, zimru::Error> {
                 let mut content = fs::read(&e.path)?;
-                if o.inflate_html && e.is_html && content.starts_with(&[0x1f, 0x8b]) {
+                let (mime, is_html) = match &e.mime {
+                    Some(m) => (m.clone(), e.is_html),
+                    None => {
+                        let sniffed = sniff_mime(&content[..content.len().min(1024)])
+                            .unwrap_or("application/octet-stream")
+                            .to_string();
+                        let html = sniffed.starts_with("text/html");
+                        (sniffed, html)
+                    }
+                };
+                if o.inflate_html && is_html && content.starts_with(&[0x1f, 0x8b]) {
                     // Inflate so the packed item, title derivation, and
                     // fulltext indexing all see real HTML — the user
                     // asked for -x, so a corrupt .gz is a hard error,
@@ -504,7 +619,7 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
                 }
                 // HTML gets its title from the <title> tag whether the
                 // file was recognised by extension or by sniffing.
-                let title = if e.is_html {
+                let title = if is_html {
                     derive_title_from_bytes(&content).unwrap_or_else(|| e.rel_str.clone())
                 } else {
                     e.rel_str.clone()
@@ -512,7 +627,7 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
                 Ok(ReadyItem {
                     rel_str: e.rel_str.clone(),
                     title,
-                    mime: e.mime.clone(),
+                    mime,
                     content,
                 })
             })
@@ -588,7 +703,7 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
     // `X/title/xapian`. The X namespace is uncompressed by kiwix
     // convention so libzim/kiwix-serve can mmap and Database(int fd)
     // directly into the index.
-    let blobs = indexer.finish(o.verbose);
+    let blobs = indexer.finish(o.verbose)?;
     // A failure mid-stream leaves the writer with an in-flight chunked
     // item, so it must abort the build — continuing would finalize a
     // corrupt archive while exiting 0.
@@ -600,11 +715,35 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
         eprintln!("[zimwriterfs] {count} items collected; finalising…");
     }
     creator.finish_writing()?;
+    validate_regular_destination(zim_file)?;
     fs::rename(&staged_zim, zim_file)?;
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(&output_parent) {
+        let _ = dir.sync_all();
+    }
     if o.verbose {
         eprintln!("[zimwriterfs] wrote {}", zim_file.display());
     }
     Ok(())
+}
+
+fn validate_regular_destination(path: &Path) -> Result<(), zimru::Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Err(zimru::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("output ZIM {} is a directory", path.display()),
+        ))),
+        Ok(meta) if !meta.file_type().is_file() => Err(zimru::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "output ZIM {} must be a regular file, not a symlink or special file",
+                path.display()
+            ),
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Recursively yield every file under `dir`. Skips dotfiles (matches upstream).

@@ -2,7 +2,7 @@ use std::ffi::{c_char, c_void, CString};
 use std::sync::Arc;
 
 use crate::cffi::blob::{zimru_blob_t, BLOB_VTABLE};
-use crate::cffi::error::{set_err, zimru_error_t};
+use crate::cffi::error::{ffi_catch, ffi_catch_infallible, set_err, zimru_error_t};
 use crate::{Cluster, Item};
 
 /// Opaque item handle. Holds a Rust `Item` plus owned `CString`s for
@@ -32,27 +32,33 @@ impl ItemVtable {
 /// Free a `zimru_item_t`.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_item_free(it: *mut zimru_item_t) {
-    if !it.is_null() {
-        drop(Box::from_raw(it));
-    }
+    ffi_catch_infallible((), || {
+        if !it.is_null() {
+            drop(Box::from_raw(it));
+        }
+    });
 }
 
 /// NUL-terminated path. Lifetime tied to the item.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_item_path(it: *const zimru_item_t) -> *const c_char {
-    if it.is_null() {
-        return std::ptr::null();
-    }
-    (*it).path.as_ptr()
+    ffi_catch_infallible(std::ptr::null(), || {
+        if it.is_null() {
+            return std::ptr::null();
+        }
+        (*it).path.as_ptr()
+    })
 }
 
 /// NUL-terminated MIME type. Lifetime tied to the item.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_item_mimetype(it: *const zimru_item_t) -> *const c_char {
-    if it.is_null() {
-        return std::ptr::null();
-    }
-    (*it).mimetype.as_ptr()
+    ffi_catch_infallible(std::ptr::null(), || {
+        if it.is_null() {
+            return std::ptr::null();
+        }
+        (*it).mimetype.as_ptr()
+    })
 }
 
 /// Single-byte namespace of the resolved entry this item belongs to
@@ -62,10 +68,12 @@ pub unsafe extern "C" fn zimru_item_mimetype(it: *const zimru_item_t) -> *const 
 /// redirects. Returns `0` on a NULL item.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_item_namespace(it: *const zimru_item_t) -> u8 {
-    if it.is_null() {
-        return 0;
-    }
-    (*it).inner.namespace()
+    ffi_catch_infallible(0, || {
+        if it.is_null() {
+            return 0;
+        }
+        (*it).inner.namespace()
+    })
 }
 
 /// Cluster index this item's bytes live in. Combine with
@@ -76,10 +84,12 @@ pub unsafe extern "C" fn zimru_item_namespace(it: *const zimru_item_t) -> u8 {
 /// call this without a non-NULL `it`.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_item_cluster_index(it: *const zimru_item_t) -> u32 {
-    if it.is_null() {
-        return 0;
-    }
-    (*it).inner.cluster_index()
+    ffi_catch_infallible(0, || {
+        if it.is_null() {
+            return 0;
+        }
+        (*it).inner.cluster_index()
+    })
 }
 
 /// Blob index within the item's cluster. Together with
@@ -88,10 +98,12 @@ pub unsafe extern "C" fn zimru_item_cluster_index(it: *const zimru_item_t) -> u3
 /// position. Returns `0` on a NULL item.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_item_blob_index(it: *const zimru_item_t) -> u32 {
-    if it.is_null() {
-        return 0;
-    }
-    (*it).inner.blob_index()
+    ffi_catch_infallible(0, || {
+        if it.is_null() {
+            return 0;
+        }
+        (*it).inner.blob_index()
+    })
 }
 
 /// Decompressed size of the item's data. Returns 0 with `*err` set if
@@ -101,16 +113,18 @@ pub unsafe extern "C" fn zimru_item_size(
     it: *const zimru_item_t,
     err: *mut *mut zimru_error_t,
 ) -> u64 {
-    if it.is_null() {
-        return 0;
-    }
-    match (*it).inner.size() {
-        Ok(n) => n,
-        Err(e) => {
-            set_err(err, e);
-            0
+    ffi_catch(err, 0, || {
+        if it.is_null() {
+            return 0;
         }
-    }
+        match (*it).inner.size() {
+            Ok(n) => n,
+            Err(e) => {
+                set_err(err, e);
+                0
+            }
+        }
+    })
 }
 
 /// Direct-access info for an item. POD struct populated by
@@ -137,27 +151,25 @@ pub unsafe extern "C" fn zimru_item_direct_access(
     it: *const zimru_item_t,
     out: *mut zimru_direct_access_t,
 ) {
-    if it.is_null() || out.is_null() {
-        return;
-    }
-    let cluster = (*it).inner.cluster_index();
-    let blob = (*it).inner.blob_index();
-    // Errors here mean the cluster index is bogus — treat as "not
-    // direct" rather than surfacing through an out-pointer, since this
-    // function's contract is "best-effort hint" and the caller has the
-    // full get_data fallback anyway.
-    let info = (*it)
-        .inner
-        .archive()
-        .blob_direct_access(cluster, blob)
-        .unwrap_or(crate::DirectAccess {
-            is_direct: false,
-            file_offset: 0,
-            size: 0,
-        });
-    (*out).is_direct = info.is_direct;
-    (*out).file_offset = info.file_offset;
-    (*out).size = info.size;
+    ffi_catch_infallible((), || {
+        if it.is_null() || out.is_null() {
+            return;
+        }
+        let cluster = (*it).inner.cluster_index();
+        let blob = (*it).inner.blob_index();
+        let info = (*it)
+            .inner
+            .archive()
+            .blob_direct_access(cluster, blob)
+            .unwrap_or(crate::DirectAccess {
+                is_direct: false,
+                file_offset: 0,
+                size: 0,
+            });
+        (*out).is_direct = info.is_direct;
+        (*out).file_offset = info.file_offset;
+        (*out).size = info.size;
+    });
 }
 
 /// Read the item's data as a heap-allocated blob handle. Caller frees
@@ -167,17 +179,19 @@ pub unsafe extern "C" fn zimru_item_get_data(
     it: *const zimru_item_t,
     err: *mut *mut zimru_error_t,
 ) -> *mut zimru_blob_t {
-    if it.is_null() {
-        set_err(err, crate::Error::EntryNotFound);
-        return std::ptr::null_mut();
-    }
-    match (*it).inner.get_data() {
-        Ok(blob) => BLOB_VTABLE.box_blob(blob),
-        Err(e) => {
-            set_err(err, e);
-            std::ptr::null_mut()
+    ffi_catch(err, std::ptr::null_mut(), || {
+        if it.is_null() {
+            set_err(err, crate::Error::EntryNotFound);
+            return std::ptr::null_mut();
         }
-    }
+        match (*it).inner.get_data() {
+            Ok(blob) => BLOB_VTABLE.box_blob(blob),
+            Err(e) => {
+                set_err(err, e);
+                std::ptr::null_mut()
+            }
+        }
+    })
 }
 
 /// Pinned blob view: a borrowed `(data, size)` slice into the
@@ -214,8 +228,10 @@ pub unsafe extern "C" fn zimru_item_read_at(
     out_read: *mut usize,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    super::read::copy_read_at(it, offset, dst, len, out_read, err, |it, pos, buf| {
-        it.inner.read_at(pos, buf)
+    ffi_catch(err, false, || {
+        super::read::copy_read_at(it, offset, dst, len, out_read, err, |it, pos, buf| {
+            it.inner.read_at(pos, buf)
+        })
     })
 }
 
@@ -236,26 +252,24 @@ pub unsafe extern "C" fn zimru_item_blob_view(
     out: *mut zimru_blob_view_t,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    if it.is_null() || out.is_null() {
-        set_err(err, crate::Error::EntryNotFound);
-        return false;
-    }
-    let (cluster, range) = match (*it).inner.pinned_blob() {
-        Ok(t) => t,
-        Err(e) => {
-            set_err(err, e);
+    ffi_catch(err, false, || {
+        if it.is_null() || out.is_null() {
+            set_err(err, crate::Error::EntryNotFound);
             return false;
         }
-    };
-    let payload = cluster.payload();
-    (*out).data = payload[range.clone()].as_ptr();
-    (*out).size = range.len() as u64;
-    // Hand ownership of the Arc<Cluster> to C as a thin raw pointer.
-    // Arc<Cluster> is sized so `into_raw` returns a single-word
-    // pointer — no Box wrapping, no allocation beyond the refcount
-    // bump that already happened during `load_cluster`.
-    (*out)._pin = Arc::into_raw(cluster) as *const c_void;
-    true
+        let (cluster, range) = match (*it).inner.pinned_blob() {
+            Ok(t) => t,
+            Err(e) => {
+                set_err(err, e);
+                return false;
+            }
+        };
+        let payload = cluster.payload();
+        (*out).data = payload[range.clone()].as_ptr();
+        (*out).size = range.len() as u64;
+        (*out)._pin = Arc::into_raw(cluster) as *const c_void;
+        true
+    })
 }
 
 /// Warm the OS page cache by reading this uncompressed item's region
@@ -267,17 +281,19 @@ pub unsafe extern "C" fn zimru_item_warmup(
     it: *const zimru_item_t,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    if it.is_null() {
-        set_err(err, crate::Error::EntryNotFound);
-        return false;
-    }
-    match (*it).inner.warmup() {
-        Ok(()) => true,
-        Err(e) => {
-            set_err(err, e);
-            false
+    ffi_catch(err, false, || {
+        if it.is_null() {
+            set_err(err, crate::Error::EntryNotFound);
+            return false;
         }
-    }
+        match (*it).inner.warmup() {
+            Ok(()) => true,
+            Err(e) => {
+                set_err(err, e);
+                false
+            }
+        }
+    })
 }
 
 /// Release the pin handle inside a [`zimru_blob_view_t`]. Safe to call
@@ -286,13 +302,15 @@ pub unsafe extern "C" fn zimru_item_warmup(
 /// `data` must not be dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_blob_view_release(view: *mut zimru_blob_view_t) {
-    if view.is_null() {
-        return;
-    }
-    let pin = (*view)._pin;
-    if !pin.is_null() {
-        let arc = Arc::from_raw(pin as *const Cluster);
-        drop(arc);
-        (*view)._pin = std::ptr::null();
-    }
+    ffi_catch_infallible((), || {
+        if view.is_null() {
+            return;
+        }
+        let pin = (*view)._pin;
+        if !pin.is_null() {
+            let arc = Arc::from_raw(pin as *const Cluster);
+            drop(arc);
+            (*view)._pin = std::ptr::null();
+        }
+    });
 }

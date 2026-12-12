@@ -76,10 +76,22 @@ pub enum Compression {
 #[derive(Debug)]
 pub struct Cluster {
     /// Decompressed (or pass-through) payload, NOT including the info byte.
-    payload: Arc<[u8]>,
+    payload: Arc<Vec<u8>>,
     extended: bool,
     blob_count: u32,
     compression: Compression,
+}
+
+fn wrap_payload(mut payload: Vec<u8>) -> Arc<Vec<u8>> {
+    let excess = payload.capacity().saturating_sub(payload.len());
+    if excess > (payload.len() / 8).max(64 * 1024) {
+        payload.shrink_to_fit();
+    }
+    Arc::new(payload)
+}
+
+pub(crate) fn addressable_limit(limit: u64) -> u64 {
+    limit.min(isize::MAX as u64)
 }
 
 impl Cluster {
@@ -93,19 +105,19 @@ impl Cluster {
         let extended = info & EXTENDED_FLAG != 0;
         let body = &raw[1..];
 
-        let limit = if extended {
+        let limit = addressable_limit(if extended {
             MAX_EXTENDED_CLUSTER_BYTES
         } else {
             MAX_STANDARD_CLUSTER_BYTES
-        };
-        let (payload, compression): (Arc<[u8]>, Compression) = match compression_id {
+        });
+        let (payload, compression): (Arc<Vec<u8>>, Compression) = match compression_id {
             COMPRESSION_NONE_LEGACY | COMPRESSION_NONE => {
                 validate_offsets(body, extended)?;
-                (Arc::from(body), Compression::None)
+                (Arc::new(body.to_vec()), Compression::None)
             }
-            COMPRESSION_XZ => (Arc::from(decode_xz(body, limit)?), Compression::Xz),
+            COMPRESSION_XZ => (wrap_payload(decode_xz(body, limit)?), Compression::Xz),
             COMPRESSION_ZSTD => (
-                Arc::from(crate::codec_zstd::exact(body, limit)?),
+                wrap_payload(crate::codec_zstd::exact(body, limit)?),
                 Compression::Zstd,
             ),
             COMPRESSION_ZLIB | COMPRESSION_BZIP2 => {
@@ -155,7 +167,7 @@ impl Cluster {
         } else {
             MAX_STANDARD_CLUSTER_BYTES
         };
-        let limit = limits.map_or(limit, |p| limit.min(p.max_decoded_bytes));
+        let limit = addressable_limit(limits.map_or(limit, |p| limit.min(p.max_decoded_bytes)));
         let body_len = len.checked_sub(1).ok_or(Error::Truncated(0))?;
         let id = info & 0x0f;
         if matches!(id, COMPRESSION_NONE | COMPRESSION_NONE_LEGACY) {
@@ -175,7 +187,7 @@ impl Cluster {
             }
             read_exact_append(&mut input, last - first, &mut payload)?;
             return Ok(Self {
-                payload: payload.into(),
+                payload: wrap_payload(payload),
                 extended,
                 blob_count: offsets.count,
                 compression: Compression::None,
@@ -204,7 +216,7 @@ impl Cluster {
         };
         let blob_count = validate_offsets(&payload, extended)?;
         Ok(Self {
-            payload: payload.into(),
+            payload: wrap_payload(payload),
             extended,
             blob_count,
             compression,
@@ -219,7 +231,11 @@ impl Cluster {
         self.blob_count
     }
 
-    pub fn payload(&self) -> &Arc<[u8]> {
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    pub(crate) fn payload_arc(&self) -> &Arc<Vec<u8>> {
         &self.payload
     }
 
@@ -237,9 +253,15 @@ impl Cluster {
             });
         }
         let ptr_size = if self.extended { 8 } else { 4 };
-        let off_pos = idx as usize * ptr_size;
+        let off_pos = usize::try_from(idx)
+            .ok()
+            .and_then(|i| i.checked_mul(ptr_size))
+            .ok_or(Error::Truncated(u64::from(idx)))?;
+        let end_pos = off_pos
+            .checked_add(ptr_size)
+            .ok_or(Error::Truncated(u64::from(idx)))?;
         let start = read_off(&self.payload, off_pos, self.extended)?;
-        let end = read_off(&self.payload, off_pos + ptr_size, self.extended)?;
+        let end = read_off(&self.payload, end_pos, self.extended)?;
         let first = (self.blob_count as u64 + 1) * ptr_size as u64;
         if start < first || end < start || end > self.payload.len() as u64 {
             return Err(Error::Truncated(end));

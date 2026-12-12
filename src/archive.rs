@@ -43,6 +43,21 @@ pub trait PositionedInput: std::fmt::Debug + Send + Sync {
 /// Maximum redirect chain depth before bailing out.
 const MAX_REDIRECTS: usize = 16;
 
+/// Upper binary-search tree levels eligible to claim permanent `OnceLock`
+/// page slots in [`Storage`]. Deeper probes check pinned pages first and
+/// otherwise use the rotating sharded page cache so cold leaves cannot
+/// crowd out hot upper-tree pivots.
+const PINNED_SEARCH_DEPTH: u32 = 5;
+
+#[inline]
+fn search_access(depth: u32) -> Access {
+    if depth < PINNED_SEARCH_DEPTH {
+        Access::Lookup
+    } else {
+        Access::Scan
+    }
+}
+
 /// Default content namespace for "new namespace" archives.
 pub const NS_CONTENT_NEW: u8 = b'C';
 /// Metadata namespace (new-style archives).
@@ -63,13 +78,14 @@ pub const NS_ARTICLES_LEGACY: u8 = b'A';
 /// embedded callers can size down.
 pub const DEFAULT_CLUSTER_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-/// Byte-budget LRU cache for decompressed clusters. Wraps `LruCache`
-/// (count-based) and adds eviction-by-bytes on every insert: clusters
+/// Byte-budget LRU cache for decompressed clusters. Wraps [`Cache`]
+/// and adds eviction-by-bytes on every insert: clusters
 /// are tracked by their decompressed payload length, and the LRU tail
-/// is evicted until the resident-byte total is under budget. Keeps the
-/// most-recently-used cluster pinned even if it exceeds the budget on
-/// its own (otherwise a single oversized cluster would lock the cache
-/// into a permanent miss).
+/// is evicted until the resident-byte total is under budget. When
+/// `max_bytes > 0`, keeps the most-recently-used cluster pinned even if
+/// it exceeds the budget on its own (otherwise a single oversized
+/// cluster would lock the cache into a permanent miss); setting
+/// `max_bytes == 0` disables residency and evicts every cached entry.
 #[derive(Debug)]
 struct ClusterByteCache {
     inner: Cache<u32, Arc<Cluster>>,
@@ -108,6 +124,10 @@ impl ClusterByteCache {
     }
 
     fn put(&mut self, idx: u32, cluster: Arc<Cluster>) {
+        if self.max_bytes == 0 {
+            self.evict_to_budget();
+            return;
+        }
         let size = cluster.payload().len();
         if let Some(prev) = self.inner.put(idx, cluster) {
             self.current_bytes = self.current_bytes.saturating_sub(prev.payload().len());
@@ -122,7 +142,8 @@ impl ClusterByteCache {
     }
 
     fn evict_to_budget(&mut self) {
-        while self.current_bytes > self.max_bytes && self.inner.len() > 1 {
+        let min_retained = usize::from(self.max_bytes > 0);
+        while self.current_bytes > self.max_bytes && self.inner.len() > min_retained {
             if let Some((_, evicted)) = self.inner.pop_lru() {
                 self.current_bytes = self.current_bytes.saturating_sub(evicted.payload().len());
                 self.evictions += 1;
@@ -240,7 +261,7 @@ impl TitleOrder {
         }
     }
 
-    fn id(&self, archive: &Archive, row: u32) -> Result<u32> {
+    fn id_with(&self, archive: &Archive, row: u32, access: Access) -> Result<u32> {
         if row >= self.count() {
             return Err(Error::BadTitleIndex(row, self.count()));
         }
@@ -248,9 +269,13 @@ impl TitleOrder {
             Self::Direct { offset, .. } => archive
                 .core
                 .storage
-                .parse(offset + u64::from(row) * 4, |bytes| raw::u32_at(bytes, 0)),
+                .parse_with(offset + u64::from(row) * 4, access, |bytes| raw::u32_at(bytes, 0)),
             Self::Decoded(ids) => Ok(ids[row as usize]),
         }
+    }
+
+    fn id(&self, archive: &Archive, row: u32) -> Result<u32> {
+        self.id_with(archive, row, Access::Lookup)
     }
 
     fn all(&self, archive: &Archive) -> Result<Arc<[u32]>> {
@@ -792,10 +817,13 @@ impl Archive {
         let attempts = (n as u64).max(64);
         for _ in 0..attempts {
             let pick = (x % n as u64) as u32;
-            let off = self.url_pointer(pick)?;
-            let ns_byte = self.core.storage.parse(off, |buf| raw::u8_at(buf, 3))?;
+            let off = self.url_pointer_with(pick, Access::Scan)?;
+            let ns_byte = self
+                .core
+                .storage
+                .parse_with(off, Access::Scan, |buf| raw::u8_at(buf, 3))?;
             if ns_byte != NS_METADATA && ns_byte != NS_INDEX {
-                return self.entry_by_url_index(pick);
+                return self.read_entry(pick, Access::Scan);
             }
             // Advance the PRNG state for the next attempt.
             x ^= x >> 30;
@@ -808,12 +836,18 @@ impl Archive {
     fn lower_bound_ns(&self, ns: u8, n: u32) -> Result<u32> {
         let mut lo = 0u32;
         let mut hi = n;
+        let mut depth = 0u32;
         while lo < hi {
+            let access = search_access(depth);
+            depth = depth.saturating_add(1);
             let mid = lo + (hi - lo) / 2;
-            let off = self.url_pointer(mid)?;
+            let off = self.url_pointer_with(mid, access)?;
             // Read the namespace byte directly without parsing the rest of
             // the dirent — it's at a fixed offset (3) inside every dirent.
-            let dirent_ns = self.core.storage.parse(off, |buf| raw::u8_at(buf, 3))?;
+            let dirent_ns = self
+                .core
+                .storage
+                .parse_with(off, access, |buf| raw::u8_at(buf, 3))?;
             if dirent_ns < ns {
                 lo = mid + 1;
             } else {
@@ -828,12 +862,15 @@ impl Archive {
         let n = self.core.header.entry_count;
         let mut lo = 0u32;
         let mut hi = n;
+        let mut depth = 0u32;
         while lo < hi {
+            let access = search_access(depth);
+            depth = depth.saturating_add(1);
             let mid = lo + (hi - lo) / 2;
-            let off = self.url_pointer(mid)?;
+            let off = self.url_pointer_with(mid, access)?;
             // Probe with `key_at` (no allocation) — only materialize the
             // full dirent on the matched leaf.
-            let cmp = self.core.storage.parse(off, |buf| {
+            let cmp = self.core.storage.parse_with(off, access, |buf| {
                 let (d_ns, d_key) = Dirent::key_at(buf, 0)?;
                 Ok(ns.cmp(&d_ns).then_with(|| url.cmp(d_key)))
             })?;
@@ -841,7 +878,10 @@ impl Archive {
                 Ordering::Less => hi = mid,
                 Ordering::Greater => lo = mid + 1,
                 Ordering::Equal => {
-                    let d = self.dirent(off)?;
+                    let d = self
+                        .core
+                        .storage
+                        .parse_with(off, Access::Scan, |buf| Dirent::parse(buf, 0))?;
                     return Ok(Entry {
                         archive: self.clone(),
                         url_index: mid,
@@ -861,11 +901,14 @@ impl Archive {
         if listing.count() != 0 {
             let mut lo = 0u32;
             let mut hi = listing.count();
+            let mut depth = 0u32;
             while lo < hi {
+                let access = search_access(depth);
+                depth = depth.saturating_add(1);
                 let mid = lo + (hi - lo) / 2;
-                let url_idx = listing.id(self, mid)?;
-                let off = self.url_pointer(url_idx)?;
-                let cmp = self.core.storage.parse(off, |buf| {
+                let url_idx = listing.id_with(self, mid, access)?;
+                let off = self.url_pointer_with(url_idx, access)?;
+                let cmp = self.core.storage.parse_with(off, access, |buf| {
                     let (d_ns, d_key) = Dirent::title_key_at(buf, 0)?;
                     Ok(ns.cmp(&d_ns).then_with(|| title.cmp(d_key)))
                 })?;
@@ -873,7 +916,10 @@ impl Archive {
                     Ordering::Less => hi = mid,
                     Ordering::Greater => lo = mid + 1,
                     Ordering::Equal => {
-                        let d = self.dirent(off)?;
+                        let d = self
+                            .core
+                            .storage
+                            .parse_with(off, Access::Scan, |buf| Dirent::parse(buf, 0))?;
                         return Ok(Entry {
                             archive: self.clone(),
                             url_index: url_idx,
@@ -942,11 +988,14 @@ impl Archive {
     ) -> Result<u32> {
         let mut lo = 0u32;
         let mut hi = listing.count();
+        let mut depth = 0u32;
         while lo < hi {
+            let access = search_access(depth);
+            depth = depth.saturating_add(1);
             let mid = lo + (hi - lo) / 2;
-            let url_idx = listing.id(self, mid)?;
-            let off = self.url_pointer(url_idx)?;
-            let cmp = self.core.storage.parse(off, |buf| {
+            let url_idx = listing.id_with(self, mid, access)?;
+            let off = self.url_pointer_with(url_idx, access)?;
+            let cmp = self.core.storage.parse_with(off, access, |buf| {
                 let (d_ns, title) = Dirent::title_key_at(buf, 0)?;
                 Ok(d_ns.cmp(&ns).then_with(|| title.as_bytes().cmp(key)))
             })?;
@@ -975,7 +1024,7 @@ impl Archive {
     pub fn get_metadata(&self, name: &str) -> Result<Vec<u8>> {
         let entry = self.entry_by_ns_path(NS_METADATA, name)?;
         let item = entry.get_item(true)?;
-        Ok(item.get_data()?.to_vec())
+        item.bytes()
     }
 
     /// List all metadata keys (entries in the `M` namespace). Binary-
@@ -1043,7 +1092,7 @@ impl Archive {
     pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
         let entry = self.get_entry_by_path(path)?;
         let item = entry.get_item(true)?;
-        Ok(item.get_data()?.to_vec())
+        item.bytes()
     }
 
     /// One-liner: fetch the entry at `path` as a UTF-8 [`String`]. Fails
@@ -1170,10 +1219,13 @@ impl Archive {
 
     fn prefix_start(&self, ns: u8, prefix: &str, mut hi: u32) -> Result<u32> {
         let mut lo = 0;
+        let mut depth = 0u32;
         while lo < hi {
+            let access = search_access(depth);
+            depth = depth.saturating_add(1);
             let mid = lo + (hi - lo) / 2;
-            let off = self.url_pointer(mid)?;
-            let cmp = self.core.storage.parse(off, |buf| {
+            let off = self.url_pointer_with(mid, access)?;
+            let cmp = self.core.storage.parse_with(off, access, |buf| {
                 let (dns, url) = Dirent::key_at(buf, 0)?;
                 Ok(dns.cmp(&ns).then_with(|| url.cmp(prefix)))
             })?;
@@ -1255,10 +1307,6 @@ impl Archive {
 
     // ---- internal helpers ----
 
-    fn dirent(&self, pos: u64) -> Result<Dirent> {
-        self.core.storage.parse(pos, |buf| Dirent::parse(buf, 0))
-    }
-
     fn table_range(&self, pos: u64, count: u32, width: u64) -> Result<Range<u64>> {
         self.core.storage.range(pos, u64::from(count) * width)
     }
@@ -1307,11 +1355,15 @@ impl Archive {
     }
 
     fn cluster_pointer(&self, idx: u32) -> Result<u64> {
+        self.cluster_pointer_with(idx, Access::Scan)
+    }
+
+    fn cluster_pointer_with(&self, idx: u32, access: Access) -> Result<u64> {
         let n = self.core.header.cluster_count;
         if idx >= n {
             return Err(Error::BadClusterIndex(idx, n));
         }
-        self.pointer(self.core.header.cluster_ptr_pos, n, idx, Access::Lookup)
+        self.pointer(self.core.header.cluster_ptr_pos, n, idx, access)
     }
 
     /// Public access to a decoded cluster by its index. The cluster is cached
@@ -1332,18 +1384,26 @@ impl Archive {
     /// Uncompressed payloads are checked in place; compressed payloads are
     /// decoded once, without populating the archive cache.
     pub fn validate_cluster_references(&self, idx: u32, blobs: &[u32]) -> Result<()> {
+        let map_blob_err = |err: Error| match err {
+            Error::BadBlobIndex { blob, count, .. } => Error::BadBlobIndex {
+                cluster: idx,
+                blob,
+                count,
+            },
+            other => other,
+        };
         let range = self.cluster_byte_range(idx)?;
         if let Some(offsets) = self.raw_offsets(&range)? {
             let mut reader = self.core.storage.reader(range.start + 1..range.end);
             offsets.validate(&mut reader)?;
             for &blob in blobs {
-                offsets.check_index(blob)?;
+                offsets.check_index(blob).map_err(map_blob_err)?;
             }
             return Ok(());
         }
         let c = self.cluster_uncached(idx)?;
         for &blob in blobs {
-            c.blob_range(blob)?;
+            c.blob_range(blob).map_err(map_blob_err)?;
         }
         Ok(())
     }
@@ -1357,26 +1417,52 @@ impl Archive {
     /// uncompressed by convention) to libxapian via `Database(int fd)`
     /// + `lseek` without copying any bytes.
     pub fn blob_direct_access(&self, cluster_idx: u32, blob_idx: u32) -> Result<DirectAccess> {
+        Ok(self
+            .blob_direct_access_with_cluster_len(cluster_idx, blob_idx)?
+            .0)
+    }
+
+    fn blob_direct_access_with_cluster_len(
+        &self,
+        cluster_idx: u32,
+        blob_idx: u32,
+    ) -> Result<(DirectAccess, u64)> {
         let cluster_range = self.cluster_byte_range(cluster_idx)?;
+        let stored_len = cluster_range.end - cluster_range.start;
         let offsets = self.raw_offsets(&cluster_range)?;
         match offsets {
             Some(offsets) => {
-                let r = offsets.blob_range(blob_idx, |at| {
-                    self.offset_at(cluster_range.start + 1 + at, offsets.width())
-                })?;
-                Ok(DirectAccess {
-                    is_direct: true,
-                    // The cluster's payload starts immediately after the
-                    // 1-byte info byte at the start of the on-disk cluster.
-                    file_offset: cluster_range.start + 1 + r.start,
-                    size: r.end - r.start,
-                })
+                let r = offsets
+                    .blob_range(blob_idx, |at| {
+                        self.offset_at(cluster_range.start + 1 + at, offsets.width())
+                    })
+                    .map_err(|err| match err {
+                        Error::BadBlobIndex { blob, count, .. } => Error::BadBlobIndex {
+                            cluster: cluster_idx,
+                            blob,
+                            count,
+                        },
+                        other => other,
+                    })?;
+                Ok((
+                    DirectAccess {
+                        is_direct: true,
+                        // The cluster's payload starts immediately after the
+                        // 1-byte info byte at the start of the on-disk cluster.
+                        file_offset: cluster_range.start + 1 + r.start,
+                        size: r.end - r.start,
+                    },
+                    stored_len,
+                ))
             }
-            None => Ok(DirectAccess {
-                is_direct: false,
-                file_offset: 0,
-                size: 0,
-            }),
+            None => Ok((
+                DirectAccess {
+                    is_direct: false,
+                    file_offset: 0,
+                    size: 0,
+                },
+                stored_len,
+            )),
         }
     }
 
@@ -1500,7 +1586,7 @@ impl Archive {
     }
 
     fn offset_at(&self, pos: u64, width: u64) -> Result<u64> {
-        self.core.storage.parse(pos, |buf| {
+        self.core.storage.parse_with(pos, Access::Scan, |buf| {
             if width == 8 {
                 raw::u64_at(buf, 0)
             } else {
@@ -1513,7 +1599,7 @@ impl Archive {
         let info = self
             .core
             .storage
-            .parse(range.start, |buf| raw::u8_at(buf, 0))?;
+            .parse_with(range.start, Access::Scan, |buf| raw::u8_at(buf, 0))?;
         RawOffsets::open(info, range.end - range.start - 1, |width| {
             self.offset_at(range.start + 1, width)
         })
@@ -1592,9 +1678,10 @@ impl Archive {
     /// decompressed clusters; `max_bytes` is the upper bound on the
     /// summed payload sizes resident at once. Default is
     /// [`DEFAULT_CLUSTER_CACHE_MAX_BYTES`]. Existing entries that push
-    /// the cache over the new budget are evicted in LRU order; a
-    /// single most-recently-used cluster larger than the budget is
-    /// kept pinned to avoid permanent misses.
+    /// the cache over the new budget are evicted in LRU order; for
+    /// non-zero budgets a single most-recently-used cluster larger than
+    /// the budget is kept pinned to avoid permanent misses, while
+    /// `max_bytes == 0` disables caching and evicts all resident clusters.
     pub fn set_cluster_cache_max_bytes(&self, max_bytes: usize) {
         self.core
             .cluster_cache
@@ -1648,14 +1735,14 @@ impl Archive {
         let n = self.core.header.entry_count;
         let file_len = self.core.file_len;
         for i in 0..n {
-            let off = self.url_pointer(i)?;
+            let off = self.url_pointer_with(i, Access::Scan)?;
             if off >= file_len {
                 return Ok(false);
             }
             if self
                 .core
                 .storage
-                .parse(off, |buf| Dirent::parse_record(buf, 0))
+                .parse_with(off, Access::Scan, |buf| Dirent::parse_record(buf, 0))
                 .is_err()
             {
                 return Ok(false);
@@ -1672,8 +1759,8 @@ impl Archive {
         let n = self.core.header.entry_count;
         let mut previous = None;
         for i in 0..n {
-            let off = self.url_pointer(i)?;
-            let key = self.core.storage.parse(off, |buf| {
+            let off = self.url_pointer_with(i, Access::Scan)?;
+            let key = self.core.storage.parse_with(off, Access::Scan, |buf| {
                 let (ns, url) = Dirent::key_at(buf, 0)?;
                 Ok((ns, url.to_owned()))
             })?;
@@ -1726,8 +1813,8 @@ impl Archive {
             if std::mem::replace(seen, true) {
                 return Ok(false);
             }
-            let off = self.url_pointer(url_idx)?;
-            let key = self.core.storage.parse(off, |buf| {
+            let off = self.url_pointer_with(url_idx, Access::Scan)?;
+            let key = self.core.storage.parse_with(off, Access::Scan, |buf| {
                 let (ns, title) = Dirent::title_key_at(buf, 0)?;
                 Ok((ns, title.to_owned()))
             })?;
@@ -1764,7 +1851,12 @@ impl Archive {
         let n = self.core.header.entry_count;
         let mime_count = self.core.mimes.len();
         for i in 0..n {
-            if let DirectoryRecord::Entry(Dirent::Article(a)) = self.directory_record(i)? {
+            let off = self.url_pointer_with(i, Access::Scan)?;
+            let record = self
+                .core
+                .storage
+                .parse_with(off, Access::Scan, |buf| Dirent::parse_record(buf, 0))?;
+            if let DirectoryRecord::Entry(Dirent::Article(a)) = record {
                 if (a.mimetype as usize) >= mime_count {
                     return Ok(false);
                 }
@@ -2028,15 +2120,66 @@ impl Item {
 
     // ---- ergonomic content accessors ----
 
-    /// Fetch the item's decompressed bytes. Shortcut for
-    /// `item.get_data()?.to_vec()`.
+    /// Fetch the item's decompressed bytes. For uncompressed clusters this
+    /// reads only the item's on-disk byte slice via [`Archive::blob_direct_access`]
+    /// without materializing or caching the surrounding cluster.
     pub fn bytes(&self) -> Result<Vec<u8>> {
+        let (direct, stored_len) = self
+            .archive
+            .blob_direct_access_with_cluster_len(self.cluster_index(), self.blob_index())?;
+        if direct.is_direct {
+            return self.read_direct_bytes(direct, stored_len);
+        }
         Ok(self.get_data()?.to_vec())
+    }
+
+    fn read_direct_bytes(&self, direct: DirectAccess, stored_len: u64) -> Result<Vec<u8>> {
+        if let Some(policy) = self.archive.core.cluster_limits {
+            if stored_len > policy.max_stored_bytes {
+                return Err(Error::Decompression(
+                    "stored cluster exceeds byte limit".into(),
+                ));
+            }
+            if !(10..=31).contains(&policy.zstd_window_log) || policy.xz_memory_bytes == 0 {
+                return Err(Error::Decompression("invalid decoder memory limits".into()));
+            }
+        }
+        let max_bytes = crate::cluster::addressable_limit(
+            self.archive.core.cluster_limits.map_or(
+                crate::cluster::MAX_EXTENDED_CLUSTER_BYTES,
+                |p| crate::cluster::MAX_EXTENDED_CLUSTER_BYTES.min(p.max_decoded_bytes),
+            ),
+        );
+        if direct.size > max_bytes {
+            return Err(Error::Truncated(direct.size));
+        }
+        let len = usize::try_from(direct.size).map_err(|_| Error::Truncated(direct.size))?;
+        let range = self
+            .archive
+            .core
+            .storage
+            .range(direct.file_offset, direct.size)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(io::Error::other)?;
+        out.resize(len, 0);
+        self.archive
+            .core
+            .storage
+            .reader(range)
+            .read_exact(&mut out)?;
+        Ok(out)
     }
 
     /// Fetch the item's content as a UTF-8 [`String`]. Returns
     /// [`Error::BadUtf8`] if the content is not valid UTF-8.
     pub fn text(&self) -> Result<String> {
+        let (direct, stored_len) = self
+            .archive
+            .blob_direct_access_with_cluster_len(self.cluster_index(), self.blob_index())?;
+        if direct.is_direct {
+            return String::from_utf8(self.read_direct_bytes(direct, stored_len)?)
+                .map_err(|_| Error::BadUtf8(0));
+        }
         let bytes = self.get_data()?;
         std::str::from_utf8(bytes.data())
             .map(str::to_owned)
@@ -2063,7 +2206,7 @@ impl Item {
     pub fn get_data(&self) -> Result<Blob> {
         let (cluster, range) = self.pinned_blob()?;
         Ok(Blob {
-            payload: cluster.payload().clone(),
+            payload: cluster.payload_arc().clone(),
             range,
         })
     }
@@ -2116,7 +2259,7 @@ impl Item {
 
 #[derive(Clone, Debug)]
 pub struct Blob {
-    payload: Arc<[u8]>,
+    payload: Arc<Vec<u8>>,
     range: std::ops::Range<usize>,
 }
 

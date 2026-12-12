@@ -86,15 +86,29 @@ static int streaming_contracts(const char *out_path, uint8_t compression) {
         DIE("hinted chunk: %s", zimru_error_message(err));
     if (!zimru_creator_end_item(c, &err))
         DIE("end hinted: %s", zimru_error_message(err));
+    if (zimru_creator_begin_item_exact(c, 0, "exact", "Exact", "text/plain",
+                                       11, 5, &err) || !err)
+        DIE("expected invalid compress_override=5 to fail");
+    zimru_error_free(err);
+    err = NULL;
+    if (!zimru_creator_begin_item_exact(c, 0, "exact", "Exact", "text/plain",
+                                        11, -1, &err))
+        DIE("begin exact: %s", zimru_error_message(err));
+    if (!zimru_creator_item_chunk(c, (const uint8_t *)"exact-", 6, &err))
+        DIE("exact chunk 1: %s", zimru_error_message(err));
+    if (!zimru_creator_item_chunk(c, (const uint8_t *)"bytes", 5, &err))
+        DIE("exact chunk 2: %s", zimru_error_message(err));
+    if (!zimru_creator_end_item(c, &err))
+        DIE("end exact: %s", zimru_error_message(err));
     if (!zimru_creator_finish_writing(c, &err))
         DIE("stream finish: %s", zimru_error_message(err));
     zimru_creator_free(c);
 
     zimru_archive_t *a = zimru_archive_open(out_path, &err);
     if (!a) DIE("stream reopen: %s", zimru_error_message(err));
-    const char *paths[] = {"buffered", "hinted"};
-    const char *bodies[] = {"retained", "x"};
-    for (size_t i = 0; i < 2; ++i) {
+    const char *paths[] = {"buffered", "hinted", "exact"};
+    const char *bodies[] = {"retained", "x", "exact-bytes"};
+    for (size_t i = 0; i < 3; ++i) {
         zimru_entry_t *entry = zimru_archive_get_entry_by_path(a, paths[i], &err);
         if (!entry) DIE("stream lookup %s: %s", paths[i], zimru_error_message(err));
         zimru_item_t *item = zimru_entry_get_item(entry, false, &err);

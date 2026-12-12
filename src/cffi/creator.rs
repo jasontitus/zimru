@@ -25,7 +25,7 @@
 
 use std::ffi::{c_char, CStr};
 
-use crate::cffi::error::{set_err, zimru_error_t};
+use crate::cffi::error::{ffi_catch_infallible, set_err, zimru_error_t};
 use crate::writer::{Creator, Item};
 use crate::Compression;
 
@@ -35,6 +35,32 @@ use crate::Compression;
 /// output file out from under the writer mid-item without aliasing).
 pub struct zimru_creator_t {
     inner: Option<Creator>,
+}
+
+/// Catch panics across `extern "C"` writer calls, consuming `(*c).inner` if an
+/// unexpected panic occurred so worker threads and staged temp files are torn
+/// down cleanly and half-mutated writer state cannot be reused.
+unsafe fn creator_catch<T>(
+    c: *mut zimru_creator_t,
+    err: *mut *mut zimru_error_t,
+    fallback: T,
+    f: impl FnOnce() -> T,
+) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(_) => {
+            if !c.is_null() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (*c).inner = None;
+                }));
+            }
+            set_err(
+                err,
+                crate::Error::Io(std::io::Error::other("internal panic in zimru C FFI")),
+            );
+            fallback
+        }
+    }
 }
 
 /// Resolve `c` to a `&mut Creator` or set `*err` and return `null_mut()`.
@@ -102,18 +128,22 @@ unsafe fn ptr_to_vec(data: *const u8, len: usize, err: *mut *mut zimru_error_t) 
 /// to level 19 when neither an explicit level nor `ZSTD_CLEVEL` is set.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_creator_new() -> *mut zimru_creator_t {
-    Box::into_raw(Box::new(zimru_creator_t {
-        inner: Some(Creator::new()),
-    }))
+    ffi_catch_infallible(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(zimru_creator_t {
+            inner: Some(Creator::new()),
+        }))
+    })
 }
 
 /// Free a creator. Safe to call on NULL. Discards any still-buffered
 /// work if the creator was never finalized.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_creator_free(c: *mut zimru_creator_t) {
-    if !c.is_null() {
-        drop(Box::from_raw(c));
-    }
+    ffi_catch_infallible((), || {
+        if !c.is_null() {
+            drop(Box::from_raw(c));
+        }
+    });
 }
 
 /// Set the cluster compression algorithm by ZIM info-byte ID:
@@ -130,21 +160,23 @@ pub unsafe extern "C" fn zimru_creator_set_compression(
     compression_id: u8,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    let comp = match compression_id {
-        1 => Compression::None,
-        4 => Compression::Xz,
-        5 => Compression::Zstd,
-        other => {
-            set_err(err, crate::Error::UnsupportedCompression(other));
+    creator_catch(c, err, false, || {
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
             return false;
         }
-    };
-    (*inner).set_compression(comp);
-    true
+        let comp = match compression_id {
+            1 => Compression::None,
+            4 => Compression::Xz,
+            5 => Compression::Zstd,
+            other => {
+                set_err(err, crate::Error::UnsupportedCompression(other));
+                return false;
+            }
+        };
+        (*inner).set_compression(comp);
+        true
+    })
 }
 
 /// Set the compression level for the active algorithm. Range and meaning
@@ -160,12 +192,14 @@ pub unsafe extern "C" fn zimru_creator_set_compression_level(
     level: i32,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    (*inner).set_compression_level(level);
-    true
+    creator_catch(c, err, false, || {
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
+        }
+        (*inner).set_compression_level(level);
+        true
+    })
 }
 
 /// Set the per-cluster decompressed-payload byte target. The bin-packer
@@ -177,12 +211,14 @@ pub unsafe extern "C" fn zimru_creator_set_cluster_size_target(
     bytes: usize,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    (*inner).set_cluster_size_target(bytes);
-    true
+    creator_catch(c, err, false, || {
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
+        }
+        (*inner).set_cluster_size_target(bytes);
+        true
+    })
 }
 
 /// Set the archive UUID. `uuid` must point to 16 readable bytes; the
@@ -193,18 +229,20 @@ pub unsafe extern "C" fn zimru_creator_set_uuid(
     uuid: *const u8,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    if uuid.is_null() {
-        set_err(err, crate::Error::EntryNotFound);
-        return false;
-    }
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    let mut bytes = [0u8; 16];
-    std::ptr::copy_nonoverlapping(uuid, bytes.as_mut_ptr(), 16);
-    (*inner).set_uuid(bytes);
-    true
+    creator_catch(c, err, false, || {
+        if uuid.is_null() {
+            set_err(err, crate::Error::EntryNotFound);
+            return false;
+        }
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
+        }
+        let mut bytes = [0u8; 16];
+        std::ptr::copy_nonoverlapping(uuid, bytes.as_mut_ptr(), 16);
+        (*inner).set_uuid(bytes);
+        true
+    })
 }
 
 /// Declare the archive's main page. A `W/mainPage` redirect to
@@ -216,18 +254,20 @@ pub unsafe extern "C" fn zimru_creator_set_main_path(
     main_path: *const c_char,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let Some(path) = cstr_to_string(main_path, err) else {
-        return false;
-    };
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    if let Err(e) = (*inner).try_set_main_path(path) {
-        set_err(err, e);
-        return false;
-    }
-    true
+    creator_catch(c, err, false, || {
+        let Some(path) = cstr_to_string(main_path, err) else {
+            return false;
+        };
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
+        }
+        if let Err(e) = (*inner).try_set_main_path(path) {
+            set_err(err, e);
+            return false;
+        }
+        true
+    })
 }
 
 /// Add a content-namespace item (stored at `C/<path>`). `content` /
@@ -254,40 +294,38 @@ pub unsafe extern "C" fn zimru_creator_add_item(
     content_len: usize,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let Some(path_str) = cstr_to_string(path, err) else {
-        return false;
-    };
-    let Some(title_str) = cstr_to_string(title, err) else {
-        return false;
-    };
-    let Some(mime_str) = cstr_to_string(mimetype, err) else {
-        return false;
-    };
-    let Some(bytes) = ptr_to_vec(content, content_len, err) else {
-        return false;
-    };
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    let item = if let Some(rest) = path_str.strip_prefix("X/") {
-        if rest.is_empty() {
-            // "X/" alone is degenerate — fall through to default 'C'.
-            Item::new(path_str, title_str, mime_str, bytes)
-        } else {
-            Item::in_namespace(b'X', rest.to_string(), title_str, mime_str, bytes)
+    creator_catch(c, err, false, || {
+        let Some(path_str) = cstr_to_string(path, err) else {
+            return false;
+        };
+        let Some(title_str) = cstr_to_string(title, err) else {
+            return false;
+        };
+        let Some(mime_str) = cstr_to_string(mimetype, err) else {
+            return false;
+        };
+        let Some(bytes) = ptr_to_vec(content, content_len, err) else {
+            return false;
+        };
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
         }
-    } else {
-        Item::new(path_str, title_str, mime_str, bytes)
-    };
-    // try_add_item, not add_item: in streaming mode this does real work and
-    // can fail. A panic reaching this extern "C" boundary would abort the
-    // process. Map the fallible operation onto the documented error contract.
-    if let Err(e) = (*inner).try_add_item(item) {
-        set_err(err, e);
-        return false;
-    }
-    true
+        let item = if let Some(rest) = path_str.strip_prefix("X/") {
+            if rest.is_empty() {
+                Item::new(path_str, title_str, mime_str, bytes)
+            } else {
+                Item::in_namespace(b'X', rest.to_string(), title_str, mime_str, bytes)
+            }
+        } else {
+            Item::new(path_str, title_str, mime_str, bytes)
+        };
+        if let Err(e) = (*inner).try_add_item(item) {
+            set_err(err, e);
+            return false;
+        }
+        true
+    })
 }
 
 /// Add an item under an explicit namespace. `namespace` is the
@@ -321,29 +359,31 @@ pub unsafe extern "C" fn zimru_creator_add_item_in_namespace(
     content_len: usize,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let Some(url_str) = cstr_to_string(url, err) else {
-        return false;
-    };
-    let Some(title_str) = cstr_to_string(title, err) else {
-        return false;
-    };
-    let Some(mime_str) = cstr_to_string(mimetype, err) else {
-        return false;
-    };
-    let Some(bytes) = ptr_to_vec(content, content_len, err) else {
-        return false;
-    };
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    if let Err(e) = (*inner).try_add_item(Item::in_namespace(
-        namespace, url_str, title_str, mime_str, bytes,
-    )) {
-        set_err(err, e);
-        return false;
-    }
-    true
+    creator_catch(c, err, false, || {
+        let Some(url_str) = cstr_to_string(url, err) else {
+            return false;
+        };
+        let Some(title_str) = cstr_to_string(title, err) else {
+            return false;
+        };
+        let Some(mime_str) = cstr_to_string(mimetype, err) else {
+            return false;
+        };
+        let Some(bytes) = ptr_to_vec(content, content_len, err) else {
+            return false;
+        };
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
+        }
+        if let Err(e) = (*inner).try_add_item(Item::in_namespace(
+            namespace, url_str, title_str, mime_str, bytes,
+        )) {
+            set_err(err, e);
+            return false;
+        }
+        true
+    })
 }
 
 /// Add a metadata entry under `M/<name>`. `mimetype` is recorded
@@ -359,24 +399,26 @@ pub unsafe extern "C" fn zimru_creator_add_metadata(
     content_len: usize,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let Some(name_str) = cstr_to_string(name, err) else {
-        return false;
-    };
-    let Some(mime_str) = cstr_to_string(mimetype, err) else {
-        return false;
-    };
-    let Some(bytes) = ptr_to_vec(content, content_len, err) else {
-        return false;
-    };
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    if let Err(e) = (*inner).try_add_metadata_with_mimetype(name_str, mime_str, bytes) {
-        set_err(err, e);
-        return false;
-    }
-    true
+    creator_catch(c, err, false, || {
+        let Some(name_str) = cstr_to_string(name, err) else {
+            return false;
+        };
+        let Some(mime_str) = cstr_to_string(mimetype, err) else {
+            return false;
+        };
+        let Some(bytes) = ptr_to_vec(content, content_len, err) else {
+            return false;
+        };
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
+        }
+        if let Err(e) = (*inner).try_add_metadata_with_mimetype(name_str, mime_str, bytes) {
+            set_err(err, e);
+            return false;
+        }
+        true
+    })
 }
 
 /// Add a square illustration of `side` pixels, stored at
@@ -390,18 +432,20 @@ pub unsafe extern "C" fn zimru_creator_add_illustration(
     png_len: usize,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let Some(bytes) = ptr_to_vec(png, png_len, err) else {
-        return false;
-    };
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    if let Err(e) = (*inner).try_add_illustration(side, bytes) {
-        set_err(err, e);
-        return false;
-    }
-    true
+    creator_catch(c, err, false, || {
+        let Some(bytes) = ptr_to_vec(png, png_len, err) else {
+            return false;
+        };
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
+        }
+        if let Err(e) = (*inner).try_add_illustration(side, bytes) {
+            set_err(err, e);
+            return false;
+        }
+        true
+    })
 }
 
 /// Add a content-namespace redirect: `C/<path>` → `C/<target_path>`.
@@ -415,24 +459,26 @@ pub unsafe extern "C" fn zimru_creator_add_redirection(
     target_path: *const c_char,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let Some(path_str) = cstr_to_string(path, err) else {
-        return false;
-    };
-    let Some(title_str) = cstr_to_string(title, err) else {
-        return false;
-    };
-    let Some(target_str) = cstr_to_string(target_path, err) else {
-        return false;
-    };
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    if let Err(e) = (*inner).try_add_redirection(path_str, title_str, target_str) {
-        set_err(err, e);
-        return false;
-    }
-    true
+    creator_catch(c, err, false, || {
+        let Some(path_str) = cstr_to_string(path, err) else {
+            return false;
+        };
+        let Some(title_str) = cstr_to_string(title, err) else {
+            return false;
+        };
+        let Some(target_str) = cstr_to_string(target_path, err) else {
+            return false;
+        };
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
+        }
+        if let Err(e) = (*inner).try_add_redirection(path_str, title_str, target_str) {
+            set_err(err, e);
+            return false;
+        }
+        true
+    })
 }
 
 /// Add an alias entry. zimru does not yet implement true aliases (which
@@ -463,29 +509,31 @@ pub unsafe extern "C" fn zimru_creator_write_to(
     path: *const c_char,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    if c.is_null() {
-        set_err(err, crate::Error::EntryNotFound);
-        return false;
-    }
-    let Some(path_str) = cstr_to_string(path, err) else {
-        return false;
-    };
-    let Some(creator) = (*c).inner.take() else {
-        set_err(
-            err,
-            crate::Error::Io(std::io::Error::other(
-                "zimru_creator: already finalized — call free, not write_to",
-            )),
-        );
-        return false;
-    };
-    match creator.write_to(std::path::PathBuf::from(path_str)) {
-        Ok(()) => true,
-        Err(e) => {
-            set_err(err, e);
-            false
+    creator_catch(c, err, false, || {
+        if c.is_null() {
+            set_err(err, crate::Error::EntryNotFound);
+            return false;
         }
-    }
+        let Some(path_str) = cstr_to_string(path, err) else {
+            return false;
+        };
+        let Some(creator) = (*c).inner.take() else {
+            set_err(
+                err,
+                crate::Error::Io(std::io::Error::other(
+                    "zimru_creator: already finalized — call free, not write_to",
+                )),
+            );
+            return false;
+        };
+        match creator.write_to(std::path::PathBuf::from(path_str)) {
+            Ok(()) => true,
+            Err(e) => {
+                set_err(err, e);
+                false
+            }
+        }
+    })
 }
 
 /// Open `path` for streaming output and switch the creator to
@@ -515,20 +563,22 @@ pub unsafe extern "C" fn zimru_creator_start_writing(
     path: *const c_char,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let Some(path_str) = cstr_to_string(path, err) else {
-        return false;
-    };
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    match (*inner).start_writing(std::path::PathBuf::from(path_str)) {
-        Ok(()) => true,
-        Err(e) => {
-            set_err(err, e);
-            false
+    creator_catch(c, err, false, || {
+        let Some(path_str) = cstr_to_string(path, err) else {
+            return false;
+        };
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
         }
-    }
+        match (*inner).start_writing(std::path::PathBuf::from(path_str)) {
+            Ok(()) => true,
+            Err(e) => {
+                set_err(err, e);
+                false
+            }
+        }
+    })
 }
 
 /// Finalize a streaming-mode creator: encode the last cluster,
@@ -550,36 +600,38 @@ pub unsafe extern "C" fn zimru_creator_finish_writing(
     c: *mut zimru_creator_t,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    if c.is_null() {
-        set_err(err, crate::Error::EntryNotFound);
-        return false;
-    }
-    let Some(creator) = (*c).inner.as_ref() else {
-        set_err(
-            err,
-            crate::Error::Io(std::io::Error::other(
-                "zimru_creator: already finalized — call free, not finish_writing",
-            )),
-        );
-        return false;
-    };
-    if creator.peek_streaming().is_none() {
-        set_err(
-            err,
-            crate::Error::Io(std::io::Error::other(
-                "zimru_creator: finish_writing called before start_writing",
-            )),
-        );
-        return false;
-    }
-    let creator = (*c).inner.take().expect("creator checked above");
-    match creator.finish_writing() {
-        Ok(()) => true,
-        Err(e) => {
-            set_err(err, e);
-            false
+    creator_catch(c, err, false, || {
+        if c.is_null() {
+            set_err(err, crate::Error::EntryNotFound);
+            return false;
         }
-    }
+        let Some(creator) = (*c).inner.as_ref() else {
+            set_err(
+                err,
+                crate::Error::Io(std::io::Error::other(
+                    "zimru_creator: already finalized — call free, not finish_writing",
+                )),
+            );
+            return false;
+        };
+        if creator.peek_streaming().is_none() {
+            set_err(
+                err,
+                crate::Error::Io(std::io::Error::other(
+                    "zimru_creator: finish_writing called before start_writing",
+                )),
+            );
+            return false;
+        }
+        let creator = (*c).inner.take().expect("creator checked above");
+        match creator.finish_writing() {
+            Ok(()) => true,
+            Err(e) => {
+                set_err(err, e);
+                false
+            }
+        }
+    })
 }
 
 /// Begin a chunked item — the caller will follow up with one or
@@ -615,47 +667,114 @@ pub unsafe extern "C" fn zimru_creator_begin_item(
     size_hint: usize,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let Some(path_str) = cstr_to_string(path, err) else {
-        return false;
-    };
-    let Some(title_str) = cstr_to_string(title, err) else {
-        return false;
-    };
-    let Some(mime_str) = cstr_to_string(mimetype, err) else {
-        return false;
-    };
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    let creator: &mut Creator = &mut *inner;
+    let _ = size_hint;
+    begin_item_impl(c, namespace, path, title, mimetype, None, None, err)
+}
 
-    // Resolve namespace: explicit `namespace` wins; if 0, fall back
-    // to the X/ prefix shortcut to match zimru_creator_add_item.
-    let (resolved_ns, resolved_path) = if namespace == 0 {
-        if let Some(rest) = path_str.strip_prefix("X/") {
-            if rest.is_empty() {
-                (None, path_str)
+/// Begin a chunked item with a known exact byte length, enabling the
+/// bounded-memory streaming Zstandard / raw cluster path on large items
+/// (>= 256 MiB by default) without buffering the full body in RAM.
+///
+/// `compress_override`: `-1` uses the creator default, `0` forces raw
+/// storage, and `1` forces the creator's configured compression.
+#[no_mangle]
+pub unsafe extern "C" fn zimru_creator_begin_item_exact(
+    c: *mut zimru_creator_t,
+    namespace: u8,
+    path: *const c_char,
+    title: *const c_char,
+    mimetype: *const c_char,
+    exact_size: u64,
+    compress_override: i8,
+    err: *mut *mut zimru_error_t,
+) -> bool {
+    let compress = match compress_override {
+        -1 => None,
+        0 => Some(false),
+        1 => Some(true),
+        other => {
+            creator_catch(c, err, (), || {
+                set_err(
+                    err,
+                    crate::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "invalid compress_override {other}; expected -1 (default), 0 (raw), or 1 (compress)"
+                        ),
+                    )),
+                );
+            });
+            return false;
+        }
+    };
+    begin_item_impl(
+        c,
+        namespace,
+        path,
+        title,
+        mimetype,
+        Some(exact_size),
+        compress,
+        err,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn begin_item_impl(
+    c: *mut zimru_creator_t,
+    namespace: u8,
+    path: *const c_char,
+    title: *const c_char,
+    mimetype: *const c_char,
+    expected_size: Option<u64>,
+    compress: Option<bool>,
+    err: *mut *mut zimru_error_t,
+) -> bool {
+    creator_catch(c, err, false, || {
+        let Some(path_str) = cstr_to_string(path, err) else {
+            return false;
+        };
+        let Some(title_str) = cstr_to_string(title, err) else {
+            return false;
+        };
+        let Some(mime_str) = cstr_to_string(mimetype, err) else {
+            return false;
+        };
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
+        }
+        let creator: &mut Creator = &mut *inner;
+
+        let (resolved_ns, resolved_path) = if namespace == 0 {
+            if let Some(rest) = path_str.strip_prefix("X/") {
+                if rest.is_empty() {
+                    (None, path_str)
+                } else {
+                    (Some(b'X'), rest.to_string())
+                }
             } else {
-                (Some(b'X'), rest.to_string())
+                (None, path_str)
             }
         } else {
-            (None, path_str)
-        }
-    } else {
-        (Some(namespace), path_str)
-    };
+            (Some(namespace), path_str)
+        };
 
-    // A capacity hint is not an exact length. Passing Some to the Rust
-    // API would impose an exact-size contract on the C caller.
-    let _ = size_hint;
-    match creator.begin_chunked_item(resolved_ns, resolved_path, title_str, mime_str, None, None) {
-        Ok(()) => true,
-        Err(e) => {
-            set_err(err, e);
-            false
+        match creator.begin_chunked_item(
+            resolved_ns,
+            resolved_path,
+            title_str,
+            mime_str,
+            expected_size,
+            compress,
+        ) {
+            Ok(()) => true,
+            Err(e) => {
+                set_err(err, e);
+                false
+            }
         }
-    }
+    })
 }
 
 /// Append a chunk of body bytes to the in-flight chunked item.
@@ -673,37 +792,39 @@ pub unsafe extern "C" fn zimru_creator_item_chunk(
     len: usize,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    if len != 0 && chunk.is_null() {
-        set_err(err, crate::Error::EntryNotFound);
-        return false;
-    }
-    if len > isize::MAX as usize {
-        set_err(
-            err,
-            crate::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid chunk buffer",
-            )),
-        );
-        return false;
-    }
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    let creator: &mut Creator = &mut *inner;
-    let slice = if len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(chunk, len)
-    };
-    match creator.chunked_item_chunk(slice) {
-        Ok(()) => true,
-        Err(e) => {
-            set_err(err, e);
-            false
+    creator_catch(c, err, false, || {
+        if len != 0 && chunk.is_null() {
+            set_err(err, crate::Error::EntryNotFound);
+            return false;
         }
-    }
+        if len > isize::MAX as usize {
+            set_err(
+                err,
+                crate::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid chunk buffer",
+                )),
+            );
+            return false;
+        }
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
+        }
+        let creator: &mut Creator = &mut *inner;
+        let slice = if len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(chunk, len)
+        };
+        match creator.chunked_item_chunk(slice) {
+            Ok(()) => true,
+            Err(e) => {
+                set_err(err, e);
+                false
+            }
+        }
+    })
 }
 
 /// Finalise the in-flight chunked item — pushes it through the
@@ -721,16 +842,18 @@ pub unsafe extern "C" fn zimru_creator_end_item(
     c: *mut zimru_creator_t,
     err: *mut *mut zimru_error_t,
 ) -> bool {
-    let inner = inner_mut(c, err);
-    if inner.is_null() {
-        return false;
-    }
-    let creator: &mut Creator = &mut *inner;
-    match creator.end_chunked_item() {
-        Ok(()) => true,
-        Err(e) => {
-            set_err(err, e);
-            false
+    creator_catch(c, err, false, || {
+        let inner = inner_mut(c, err);
+        if inner.is_null() {
+            return false;
         }
-    }
+        let creator: &mut Creator = &mut *inner;
+        match creator.end_chunked_item() {
+            Ok(()) => true,
+            Err(e) => {
+                set_err(err, e);
+                false
+            }
+        }
+    })
 }

@@ -49,7 +49,25 @@ fn main() -> ExitCode {
     let mut i = 1;
     while i < args.len() {
         let a = &args[i];
-        match a.as_str() {
+        let (flag, inline) = if let Some(eq) = a.find('=').filter(|_| a.starts_with('-')) {
+            (&a[..eq], Some(&a[eq + 1..]))
+        } else {
+            (a.as_str(), None)
+        };
+        let next_val = |inline: Option<&str>, i: &mut usize| -> Result<String, ExitCode> {
+            if let Some(v) = inline {
+                return Ok(v.to_string());
+            }
+            *i += 1;
+            match args.get(*i) {
+                Some(v) => Ok(v.clone()),
+                None => {
+                    eprintln!("zimrecreate: option `{flag}` requires a value");
+                    Err(ExitCode::from(2))
+                }
+            }
+        };
+        match flag {
             "-v" | "--version" => {
                 println!("{VERSION}");
                 return ExitCode::SUCCESS;
@@ -60,64 +78,95 @@ fn main() -> ExitCode {
             }
             "-j" | "--withoutFTIndex" => without_ft_index = true,
             "--without-indexes" => without_indexes = true,
-            "--xapianbuilder-path" => {
-                i += 1;
-                xapianbuilder_path = args.get(i).map(PathBuf::from);
-            }
+            "--xapianbuilder-path" => match next_val(inline, &mut i) {
+                Ok(val) => xapianbuilder_path = Some(PathBuf::from(val)),
+                Err(code) => return code,
+            },
             "-J" | "--threads" => {
-                i += 1;
-                if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
-                    // Sizes the writer's encode worker pool (and the
-                    // cluster-grouped source reads). Ignore failure —
-                    // it just means a pool was already initialised.
-                    let _ = rayon::ThreadPoolBuilder::new()
-                        .num_threads(n)
-                        .build_global();
+                let raw = match next_val(inline, &mut i) {
+                    Ok(val) => val,
+                    Err(code) => return code,
+                };
+                match raw.parse::<usize>().ok().filter(|&n| n >= 1) {
+                    Some(n) => {
+                        // Sizes the writer's encode worker pool (and the
+                        // cluster-grouped source reads). Ignore failure —
+                        // it just means a pool was already initialised.
+                        let _ = rayon::ThreadPoolBuilder::new()
+                            .num_threads(n)
+                            .build_global();
+                    }
+                    None => {
+                        eprintln!(
+                            "zimrecreate: `{flag}` requires a positive thread count; got `{raw}`"
+                        );
+                        return ExitCode::from(2);
+                    }
                 }
             }
             "--compression" => {
-                i += 1;
-                match args.get(i).map(String::as_str) {
-                    Some("none") => compression = Compression::None,
-                    Some("zstd") => compression = Compression::Zstd,
-                    Some("xz") => compression = Compression::Xz,
+                let raw = match next_val(inline, &mut i) {
+                    Ok(val) => val,
+                    Err(code) => return code,
+                };
+                match raw.as_str() {
+                    "none" => compression = Compression::None,
+                    "zstd" => compression = Compression::Zstd,
+                    "xz" => compression = Compression::Xz,
                     other => {
-                        eprintln!("zimrecreate: unknown --compression `{other:?}`");
+                        eprintln!("zimrecreate: unknown --compression `{other}`");
                         return ExitCode::from(2);
                     }
                 }
             }
             "--compression-level" => {
-                i += 1;
-                match args.get(i).and_then(|s| s.parse::<i32>().ok()) {
-                    Some(n) => compression_level = Some(n),
-                    None => {
-                        eprintln!("zimrecreate: --compression-level requires an integer");
+                let raw = match next_val(inline, &mut i) {
+                    Ok(val) => val,
+                    Err(code) => return code,
+                };
+                match raw.parse::<i32>() {
+                    Ok(n) => compression_level = Some(n),
+                    Err(_) => {
+                        eprintln!("zimrecreate: --compression-level requires an integer; got `{raw}`");
                         return ExitCode::from(2);
                     }
                 }
             }
             "--cluster-size" => {
-                i += 1;
-                cluster_target = args.get(i).and_then(|s| s.parse().ok());
+                let raw = match next_val(inline, &mut i) {
+                    Ok(val) => val,
+                    Err(code) => return code,
+                };
+                match raw.parse::<usize>().ok().filter(|&n| n >= 1) {
+                    Some(n) => cluster_target = Some(n),
+                    None => {
+                        eprintln!(
+                            "zimrecreate: --cluster-size requires a positive byte size; got `{raw}`"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
             }
             "--cluster-by" => {
-                i += 1;
-                cluster_strategy = match args.get(i).map(String::as_str) {
-                    Some("single") | Some("") => ClusterStrategy::Single,
-                    Some("mime") => ClusterStrategy::ByMime,
-                    Some("extension") | Some("ext") => ClusterStrategy::ByExtension,
-                    Some("path") | Some("path-segment") => ClusterStrategy::ByFirstPathSegment,
+                let raw = match next_val(inline, &mut i) {
+                    Ok(val) => val,
+                    Err(code) => return code,
+                };
+                cluster_strategy = match raw.as_str() {
+                    "single" | "" => ClusterStrategy::Single,
+                    "mime" => ClusterStrategy::ByMime,
+                    "extension" | "ext" => ClusterStrategy::ByExtension,
+                    "path" | "path-segment" => ClusterStrategy::ByFirstPathSegment,
                     other => {
                         eprintln!(
-                            "zimrecreate: --cluster-by must be one of single|mime|extension|path; got `{other:?}`"
+                            "zimrecreate: --cluster-by must be one of single|mime|extension|path; got `{other}`"
                         );
                         return ExitCode::from(2);
                     }
                 };
             }
-            a if a.starts_with('-') => {
-                eprintln!("zimrecreate: unknown option `{a}`");
+            other if other.starts_with('-') => {
+                eprintln!("zimrecreate: unknown option `{other}`");
                 return ExitCode::from(2);
             }
             _ => {
@@ -125,6 +174,9 @@ fn main() -> ExitCode {
                     src = Some(a.to_string());
                 } else if dst.is_none() {
                     dst = Some(a.to_string());
+                } else {
+                    eprintln!("zimrecreate: unexpected positional argument `{a}`");
+                    return ExitCode::from(2);
                 }
             }
         }
@@ -234,7 +286,7 @@ fn run(
             false,
             !without_ft_index,
             true,
-        )
+        )?
     };
 
     // Iterate every entry, partition by kind. We skip:
@@ -436,13 +488,24 @@ fn run(
     // mid-stream leaves the writer with an in-flight chunked item, so
     // it must abort the build — continuing would finalize a corrupt
     // archive while exiting 0.
-    let blobs = indexer.finish(false);
+    let blobs = indexer.finish(false)?;
     for blob in blobs {
         blob.add_to(&mut creator)?;
     }
 
     creator.finish_writing()?;
+    ensure_distinct_output(Path::new(src), Path::new(dst))?;
     std::fs::rename(&output_path, dst)?;
+    #[cfg(unix)]
+    {
+        let parent = Path::new(dst)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -472,11 +535,26 @@ fn content_path(legacy: bool, namespace: u8, path: &str) -> Option<String> {
 }
 fn ensure_distinct_output(source: &Path, destination: &Path) -> Result<(), zimru::Error> {
     let source_metadata = std::fs::metadata(source)?;
-    let destination_metadata = match std::fs::metadata(destination) {
+    let destination_metadata = match std::fs::symlink_metadata(destination) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    if destination_metadata.is_dir() {
+        return Err(zimru::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("destination {} is a directory", destination.display()),
+        )));
+    }
+    if !destination_metadata.file_type().is_file() {
+        return Err(zimru::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "destination {} must be a regular file, not a symlink or special file",
+                destination.display()
+            ),
+        )));
+    }
     #[cfg(unix)]
     let aliases = {
         use std::os::unix::fs::MetadataExt;

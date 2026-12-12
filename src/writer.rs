@@ -5,18 +5,18 @@
 //! ```no_run
 //! use zimru::writer::{Creator, Item};
 //! let mut c = Creator::new();
-//! c.set_main_path("home");
-//! c.add_item(Item::html("home", "Home", "<h1>Hi</h1>"));
-//! c.add_metadata("Title", "Demo");
-//! c.add_metadata("Language", "eng");
+//! c.try_set_main_path("home")?;
+//! c.try_add_item(Item::html("home", "Home", "<h1>Hi</h1>"))?;
+//! c.try_add_metadata("Title", "Demo")?;
+//! c.try_add_metadata("Language", "eng")?;
 //! c.write_to("demo.zim")?;
 //! # Ok::<(), zimru::Error>(())
 //! ```
 //!
-//! Output: version `5.1` (new namespaces: `C` for content, `M` metadata,
-//! `W` well-known, `X` indexes), in-header URL + title pointer lists, MD5
-//! trailer. Readable by libzim 8+ and by `zimru` itself. Cross-validated
-//! with upstream `zimcheck -A`.
+//! Output: version `6.3` (new namespaces: `C` for content, `M` metadata,
+//! `W` well-known, `X` indexes), in-header URL + title pointer lists plus
+//! `X/listing/titleOrdered/v1`, and a 16-byte MD5 trailer. Readable by
+//! libzim 8+ and by `zimru` itself. Cross-validated with upstream `zimcheck -A`.
 //!
 //! Bin-packing strategy: items are grouped greedily until the running
 //! payload reaches `cluster_size_target` bytes (default 2 MiB, matching
@@ -557,7 +557,7 @@ pub struct Creator {
     redirections: Vec<Redirection>,
     metadata: Vec<MetadataEntry>,
     illustrations: Vec<(u32, Vec<u8>)>,
-    entry_keys: HashSet<[u8; 16]>,
+    entry_keys: HashSet<[u8; 32]>,
     main_path: Option<String>,
     compression: Compression,
     compression_level: Option<i32>,
@@ -634,16 +634,17 @@ impl Creator {
         self
     }
 
-    /// 128-bit digest of `(namespace, path)`: duplicate detection must not
-    /// retain a second copy of every path for the whole build (hundreds of
-    /// MB on multi-million-entry recreates). MD5 is already linked for the
-    /// archive checksum; a collision can only cause a spurious duplicate
-    /// rejection, never a missed one.
-    fn entry_key_digest(namespace: u8, path: &str) -> [u8; 16] {
-        let mut h = md5::Context::new();
-        h.consume([namespace]);
-        h.consume(path.as_bytes());
-        h.finalize().0
+    /// 256-bit SHA-256 digest of `(namespace, path)`: duplicate detection
+    /// must not retain a second copy of every path for the whole build
+    /// (hundreds of MB on multi-million-entry recreates), and SHA-256 resists
+    /// chosen-prefix collisions on untrusted input filenames.
+    fn entry_key_digest(namespace: u8, path: &str) -> [u8; 32] {
+        let mut h = chksum_hash_sha2_256::new();
+        h.update([namespace]);
+        h.update(path.as_bytes());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(h.digest().as_ref());
+        out
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -1352,9 +1353,12 @@ fn build_counter_string(
 /// back. Real libzim's only positional invariant is `mime_list_pos
 /// == 80`, which we honour via the reserved region.
 struct Streamer {
-    /// Either this field or the encode pipeline owns the output. Both are
-    /// absent after an irreversible error; only a fresh Creator can start over.
+    /// Either this field or the encode pipeline owns the staged output handle.
+    /// Both are absent after an irreversible error; only a fresh Creator can start over.
     file: Option<File>,
+    /// Unlinks the staged sibling temporary file on drop unless `finalize`
+    /// succeeds and atomically persists it onto `output_path`.
+    staged_temp: Option<tempfile::TempPath>,
     file_pos: u64,
     output_path: std::path::PathBuf,
 
@@ -1467,6 +1471,35 @@ struct PendingArticle {
     blob_idx: u32,
 }
 
+fn validate_regular_output_target(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty output path").into());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("output path {} is a directory", path.display()),
+            )
+            .into());
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "output path {} must be a regular file, not a symlink or special file",
+                    path.display()
+                ),
+            )
+            .into());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
 impl Streamer {
     fn ensure_writable(&self) -> Result<()> {
         if self.file.is_none() && self.pipeline.is_none() {
@@ -1481,6 +1514,7 @@ impl Streamer {
         // Dropping a pipeline joins its workers and releases its output file.
         self.pipeline.take();
         self.file.take();
+        self.staged_temp.take();
         self.in_flight.take();
         self.streamed_data.take();
         self.streamed_clusters.clear();
@@ -1671,12 +1705,23 @@ impl Streamer {
         cluster_strategy: ClusterStrategy,
         streaming_threshold: usize,
     ) -> Result<Self> {
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
+        validate_regular_output_target(path)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        // Stage into a sibling temporary file on the destination filesystem so
+        // an existing archive at `path` stays intact and failed builds never
+        // strand a truncated zero-header file at `path`. On Unix, request mode
+        // 0o666 so `open(2)` masks with `~umask` (e.g. 0o644) rather than
+        // tempfile's private 0o600 default.
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let (mut file, temp_path) = builder.tempfile_in(parent)?.into_parts();
         // Reserve [0, 80) for the header placeholder + [80, 80 +
         // MIME_LIST_RESERVE) for the mime list. We'll fill both at
         // finalize time once we know the final values.
@@ -1685,6 +1730,7 @@ impl Streamer {
         file.write_all(&zeros)?;
         Ok(Streamer {
             file: Some(file),
+            staged_temp: Some(temp_path),
             file_pos: HEADER_SIZE as u64 + MIME_LIST_RESERVE as u64,
             output_path: path.to_path_buf(),
             compression,
@@ -1751,7 +1797,8 @@ impl Streamer {
             // so the in-flight buckets / encode pipeline can keep
             // doing whatever they were doing — they write to
             // `self.file`, we write somewhere else.
-            let cluster_idx = self.cluster_offsets.len() as u32;
+            let cluster_idx = u32::try_from(self.cluster_offsets.len())
+                .map_err(|_| invalid_input("cluster count exceeds u32::MAX"))?;
 
             // Intern this item's mime so we can record it in the dirent.
             let mime_idx = intern_mime(&meta.mimetype, &mut self.mimes, &mut self.mime_index)?;
@@ -1829,7 +1876,7 @@ impl Streamer {
             };
             self.cluster_offsets.push(0);
             self.stats.items_streamed += 1;
-            self.stats.raw_bytes_total += expected;
+            self.stats.raw_bytes_total = self.stats.raw_bytes_total.saturating_add(expected);
             return Ok(());
         }
 
@@ -2126,7 +2173,10 @@ impl Streamer {
         let body = item.content;
         let body_len = body.len();
         self.stats.items_buffered += 1;
-        self.stats.raw_bytes_total += body_len as u64;
+        self.stats.raw_bytes_total = self
+            .stats
+            .raw_bytes_total
+            .saturating_add(body_len as u64);
         let comp = effective_compression(self.compression, item.compress, item.namespace);
         // Take the scratch buffer out of `self` so composing the key can
         // borrow it while the rest of `self` stays free for the calls
@@ -2185,7 +2235,8 @@ impl Streamer {
             }
             None => return Ok(()),
         };
-        let cluster_idx = self.cluster_offsets.len() as u32;
+        let cluster_idx = u32::try_from(self.cluster_offsets.len())
+            .map_err(|_| invalid_input("cluster count exceeds u32::MAX"))?;
         // Reserve the slot now (offset filled in when we write).
         self.cluster_offsets.push(0);
         // Commit dirents — this cluster_idx is final regardless of
@@ -2398,6 +2449,8 @@ impl Streamer {
         }) {
             return Err(invalid_input("duplicate archive entry key"));
         }
+        let entry_count = u32::try_from(self.dirents.len())
+            .map_err(|_| invalid_input("entry count exceeds u32::MAX"))?;
 
         // 5. Resolve redirect targets to URL-pointer-order indices.
         //    Two passes (collect then apply) so the binary search can
@@ -2509,7 +2562,8 @@ impl Streamer {
             for idx in title_order {
                 listing_bytes.extend_from_slice(&idx.to_le_bytes());
             }
-            let cluster_idx = self.cluster_offsets.len() as u32;
+            let cluster_idx = u32::try_from(self.cluster_offsets.len())
+                .map_err(|_| invalid_input("cluster count exceeds u32::MAX"))?;
             self.cluster_offsets.push(0);
             let listing = self
                 .dirents
@@ -2520,7 +2574,10 @@ impl Streamer {
                 *cluster = cluster_idx;
             }
             self.stats.items_buffered += 1;
-            self.stats.raw_bytes_total += listing_bytes.len() as u64;
+            self.stats.raw_bytes_total = self
+                .stats
+                .raw_bytes_total
+                .saturating_add(listing_bytes.len() as u64);
             self.send_cluster(cluster_idx, vec![listing_bytes], Compression::None)?;
         }
 
@@ -2530,7 +2587,7 @@ impl Streamer {
         // 6d. Final title-pointer order — over all dirents
         //     including the listing entry. This is what gets
         //     written to the title pointer table.
-        let mut title_order: Vec<u32> = (0..self.dirents.len() as u32).collect();
+        let mut title_order: Vec<u32> = (0..entry_count).collect();
         title_order.sort_unstable_by(|&a, &b| {
             let da = &self.dirents[a as usize];
             let db = &self.dirents[b as usize];
@@ -2540,8 +2597,8 @@ impl Streamer {
         });
 
         // 7. Compute layout positions for the trailing tables.
-        let entry_count = self.dirents.len() as u32;
-        let cluster_count = self.cluster_offsets.len() as u32;
+        let cluster_count = u32::try_from(self.cluster_offsets.len())
+            .map_err(|_| invalid_input("cluster count exceeds u32::MAX"))?;
 
         let url_ptr_pos = self.file_pos;
         let title_ptr_pos = url_ptr_pos + (entry_count as u64) * 8;
@@ -2549,10 +2606,9 @@ impl Streamer {
         let dirents_pos = cluster_ptr_pos + (cluster_count as u64) * 8;
 
         // 8. Compute each dirent's absolute offset from its encoded
-        //    size alone — the bytes are rendered straight into the
-        //    staging buffer in step 10, so no per-dirent Vec is
-        //    allocated (a 1 M-entry build would otherwise do 1 M
-        //    allocations plus an extra copy of every dirent).
+        //    size alone — the bytes are streamed straight through an
+        //    8 MiB BufWriter in step 10, so neither per-dirent Vecs nor
+        //    a multi-gigabyte whole-table staging Vec is allocated.
         let mut dirent_offsets: Vec<u64> = Vec::with_capacity(self.dirents.len());
         let mut cursor = dirents_pos;
         for d in &self.dirents {
@@ -2576,37 +2632,39 @@ impl Streamer {
             u32::MAX
         };
 
-        // 10. Write the trailing tables in one forward pass.
+        // 10. Stream the trailing tables in one forward buffered pass.
         //
-        // The naïve form is one `write_all` per element, which on
-        // texas (1.08 M dirents) is ~3 M syscalls. We stage every
-        // table into a single `Vec<u8>` and emit one `write_all`
-        // (which on Linux/macOS turns into a small handful of
-        // kernel `write(2)` syscalls amortised over MB-sized
-        // chunks). Same kernel-syscall reduction io_uring's
-        // batched-submission would buy here, without io_uring.
+        // An 8 MiB BufWriter gives the same kernel-syscall amortization as a
+        // contiguous whole-table Vec while capping peak finalize buffer RAM at
+        // 8 MiB instead of O(total dirent + pointer table bytes).
         let table_phase = Instant::now();
         let cluster_offsets = std::mem::take(&mut self.cluster_offsets);
-        let total_table_bytes = dirent_offsets.len() * 8
-            + title_order.len() * 4
-            + cluster_offsets.len() * 8
-            + (checksum_pos - dirents_pos) as usize;
-        let mut staging = Vec::with_capacity(total_table_bytes);
-        for off in &dirent_offsets {
-            staging.extend_from_slice(&off.to_le_bytes());
+        {
+            let file = self
+                .file
+                .as_mut()
+                .ok_or_else(|| Error::Io(std::io::Error::other("output file unavailable")))?;
+            let mut buffered = std::io::BufWriter::with_capacity(8 * 1024 * 1024, file);
+            for off in &dirent_offsets {
+                buffered.write_all(&off.to_le_bytes())?;
+            }
+            drop(dirent_offsets);
+            for idx in &title_order {
+                buffered.write_all(&idx.to_le_bytes())?;
+            }
+            drop(title_order);
+            for off in &cluster_offsets {
+                buffered.write_all(&off.to_le_bytes())?;
+            }
+            drop(cluster_offsets);
+            let mut dirent_scratch = Vec::with_capacity(256);
+            for d in &self.dirents {
+                dirent_scratch.clear();
+                encode_dirent_into(d, &mut dirent_scratch);
+                buffered.write_all(&dirent_scratch)?;
+            }
+            buffered.flush()?;
         }
-        for idx in &title_order {
-            staging.extend_from_slice(&idx.to_le_bytes());
-        }
-        for off in &cluster_offsets {
-            staging.extend_from_slice(&off.to_le_bytes());
-        }
-        for d in &self.dirents {
-            encode_dirent_into(d, &mut staging);
-        }
-        self.file_mut()?.write_all(&staging)?;
-        drop(staging);
-        drop(dirent_offsets);
         self.stats.table_write += table_phase.elapsed();
 
         // 11. Encode the mime list and write at offset 80 (the rest
@@ -2661,13 +2719,18 @@ impl Streamer {
         let digest = hash.finalize().0;
         self.file_mut()?.seek(SeekFrom::Start(checksum_pos))?;
         self.file_mut()?.write_all(&digest)?;
-        self.file_mut()?.flush()?;
+        self.file_mut()?.sync_all()?;
         self.stats.md5_pass += md5_phase.elapsed();
 
-        // Verify the same file we wrote even if its pathname is replaced.
+        // Verify the same staged file we wrote before publishing it onto
+        // `output_path`, then close the file handle so Windows rename succeeds.
         let output = self.file.take().ok_or_else(|| {
             std::io::Error::other("missing output handle during post-write verification")
         })?;
+        let staged_temp = self.staged_temp.take().ok_or_else(|| {
+            std::io::Error::other("missing staged temp path during post-write verification")
+        })?;
+        let output_path = std::mem::take(&mut self.output_path);
         let started = self.started;
         let mut stats = std::mem::take(&mut self.stats);
         drop(self);
@@ -2675,12 +2738,29 @@ impl Streamer {
         let verify_phase = Instant::now();
         let archive = crate::archive::Archive::from_file(output)?;
         verify_archive(&archive)?;
+        let final_len = archive.file_len();
+        drop(archive);
         stats.verify_pass += verify_phase.elapsed();
+
+        validate_regular_output_target(&output_path)?;
+        staged_temp
+            .persist(&output_path)
+            .map_err(|e| Error::Io(e.error))?;
+        #[cfg(unix)]
+        {
+            let parent = output_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
 
         // Print only when the user explicitly asks via env var, so
         // routine cargo-test runs stay quiet.
         if std::env::var_os("ZIMRU_STATS").is_some() {
-            stats.print_summary(started, archive.file_len());
+            stats.print_summary(started, final_len);
         }
         Ok(())
     }
@@ -3054,7 +3134,7 @@ mod tests {
             .try_add_item(Item::text("next", "", b"body"))
             .is_err());
         assert!(creator.finish_writing().is_err());
-        std::fs::remove_file(path).unwrap();
+        assert!(!path.exists(), "failed build must not leave a partial file at target path");
     }
 
     #[test]
@@ -3092,7 +3172,7 @@ mod tests {
         else {
             panic!("expected a streamed raw item");
         };
-        *temp_file = File::open(&path).unwrap();
+        *temp_file = File::open(file!()).unwrap();
         assert!(creator.chunked_item_chunk(b"data").is_err());
         let stream = creator.stream.as_ref().unwrap();
         assert!(stream.in_flight.is_none());
@@ -3100,7 +3180,7 @@ mod tests {
         assert!(stream.streamed_clusters.is_empty());
         assert!(creator.end_chunked_item().is_err());
         assert!(creator.finish_writing().is_err());
-        std::fs::remove_file(path).unwrap();
+        assert!(!path.exists(), "failed build must not leave a partial file at target path");
     }
 
     #[test]
@@ -3112,7 +3192,7 @@ mod tests {
         creator.start_writing(&path).unwrap();
         let streamer = creator.stream.as_mut().unwrap();
         // Force an actual I/O failure in the background writer, not a mock.
-        streamer.file = Some(File::open(&path).unwrap());
+        streamer.file = Some(File::open(file!()).unwrap());
         streamer
             .push_item(Item::text("fails", "", b"body"))
             .unwrap();
@@ -3127,6 +3207,60 @@ mod tests {
             .try_add_item(Item::text("retry", "", b"data"))
             .is_err());
         assert!(creator.finish_writing().is_err());
-        let _ = std::fs::remove_file(path);
+        assert!(!path.exists(), "failed build must not leave a partial file at target path");
+    }
+
+    #[test]
+    fn failed_finalize_preserves_preexisting_target_archive() {
+        let path = output_path("preserve-existing");
+        std::fs::write(&path, b"preexisting-valid-bytes").unwrap();
+        let mut creator = Creator::new();
+        creator.add_item(Item::text("real", "Real", "present"));
+        creator.add_redirection("broken", "Broken", "missing-target");
+        assert!(creator.write_to(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"preexisting-valid-bytes");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_written_archive_respects_umask_and_rejects_symlink_targets() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let probe = output_path("umask-probe");
+        File::create(&probe).unwrap();
+        let expected_mode = std::fs::metadata(&probe).unwrap().permissions().mode() & 0o777;
+        std::fs::remove_file(&probe).unwrap();
+
+        let archive_path = output_path("umask-archive");
+        let mut creator = Creator::new();
+        creator.add_item(Item::text("home", "Home", "hello"));
+        creator.write_to(&archive_path).unwrap();
+        let actual_mode = std::fs::metadata(&archive_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            actual_mode, expected_mode,
+            "archive permissions {actual_mode:o} did not match umask {expected_mode:o}"
+        );
+
+        let target = output_path("symlink-target");
+        std::fs::write(&target, b"keep-target").unwrap();
+        let link = output_path("symlink-dest");
+        symlink(&target, &link).unwrap();
+        let mut c2 = Creator::new();
+        c2.add_item(Item::text("home", "Home", "replacement"));
+        assert!(c2.write_to(&link).is_err());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-target");
+
+        std::fs::remove_file(archive_path).unwrap();
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(target).unwrap();
     }
 }

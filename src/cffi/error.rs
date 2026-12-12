@@ -76,29 +76,90 @@ pub(super) unsafe fn set_err(out: *mut *mut zimru_error_t, err: Error) {
     }
 }
 
+/// Catch any unexpected Rust panic before it can unwind across an `extern "C"`
+/// ABI boundary, recording an error into `out` when non-null.
+pub(super) unsafe fn ffi_catch<T>(
+    out: *mut *mut zimru_error_t,
+    fallback: T,
+    f: impl FnOnce() -> T,
+) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(_) => {
+            set_err(
+                out,
+                Error::Io(std::io::Error::other("internal panic in zimru C FFI")),
+            );
+            fallback
+        }
+    }
+}
+
+/// Catch any unexpected Rust panic on an `extern "C"` entry point without an
+/// error out-parameter, returning `fallback` instead of aborting the process.
+pub(super) fn ffi_catch_infallible<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
 /// Get the human-readable message of a `zimru_error_t`. Pointer remains
 /// valid until the error is freed.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_error_message(err: *const zimru_error_t) -> *const c_char {
-    if err.is_null() {
-        return std::ptr::null();
-    }
-    (*err).message.as_ptr()
+    ffi_catch_infallible(std::ptr::null(), || {
+        if err.is_null() {
+            return std::ptr::null();
+        }
+        (*err).message.as_ptr()
+    })
 }
 
 /// Numeric error code (see [`zimru_error_code_t`]).
 #[no_mangle]
 pub unsafe extern "C" fn zimru_error_code(err: *const zimru_error_t) -> i32 {
-    if err.is_null() {
-        return zimru_error_code_t::Unknown as i32;
-    }
-    (*err).code
+    ffi_catch_infallible(zimru_error_code_t::Unknown as i32, || {
+        if err.is_null() {
+            return zimru_error_code_t::Unknown as i32;
+        }
+        (*err).code
+    })
 }
 
 /// Free a `zimru_error_t` allocated by a previous fallible call.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_error_free(err: *mut zimru_error_t) {
-    if !err.is_null() {
-        drop(Box::from_raw(err));
+    ffi_catch_infallible((), || {
+        if !err.is_null() {
+            drop(Box::from_raw(err));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn ffi_catch_converts_panics_into_zimru_error_without_unwinding() {
+        let mut err: *mut zimru_error_t = std::ptr::null_mut();
+        let rc = unsafe {
+            ffi_catch(&mut err, false, || -> bool {
+                panic!("simulated internal panic");
+            })
+        };
+        assert!(!rc);
+        assert!(!err.is_null());
+        unsafe {
+            assert_eq!(zimru_error_code(err), zimru_error_code_t::Io as i32);
+            let msg = CStr::from_ptr(zimru_error_message(err))
+                .to_string_lossy()
+                .into_owned();
+            assert!(msg.contains("internal panic"), "got {msg}");
+            zimru_error_free(err);
+        }
+        let fallback = ffi_catch_infallible(42usize, || -> usize {
+            panic!("simulated infallible panic");
+        });
+        assert_eq!(fallback, 42);
     }
 }

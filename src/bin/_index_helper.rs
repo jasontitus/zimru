@@ -90,6 +90,8 @@ struct Job {
     /// Counts writes between `try_wait` liveness probes — see
     /// [`write_raw`].
     writes_since_liveness_check: u32,
+    docs_fed: u64,
+    feed_error: Option<String>,
     out_path: PathBuf,
     url: &'static str,
 }
@@ -215,21 +217,28 @@ impl IndexHelper {
         verbose: bool,
         want_fulltext: bool,
         want_title: bool,
-    ) -> Self {
+    ) -> Result<Self, zimru::Error> {
         if !want_fulltext && !want_title {
-            return Self::disabled();
+            return Ok(Self::disabled());
         }
+        let explicit_or_env = explicit_path.is_some()
+            || std::env::var_os("XAPIANBUILDER").is_some_and(|v| !v.is_empty());
         let bin = match resolve_binary(explicit_path) {
             Some(p) => p,
             None => {
-                if verbose {
+                if explicit_or_env {
+                    eprintln!(
+                        "[zimwriterfs] warning: configured xapianbuilder binary not found; \
+                         building ZIM without search indexes."
+                    );
+                } else if verbose {
                     eprintln!(
                         "[zimwriterfs] xapianbuilder not found on $PATH; \
                          building ZIM without search indexes. Set \
                          $XAPIANBUILDER or pass --xapianbuilder-path to enable."
                     );
                 }
-                return Self::disabled();
+                return Ok(Self::disabled());
             }
         };
 
@@ -240,10 +249,16 @@ impl IndexHelper {
             match spawn_one(&bin, "fulltext", &fulltext_out, language) {
                 Ok(j) => Some(j),
                 Err(e) => {
+                    if explicit_or_env {
+                        return Err(zimru::Error::Io(std::io::Error::new(
+                            e.kind(),
+                            format!("xapianbuilder fulltext spawn failed ({}): {e}", bin.display()),
+                        )));
+                    }
                     eprintln!(
                         "[zimwriterfs] xapianbuilder fulltext spawn failed: {e}; skipping indexes"
                     );
-                    return Self::disabled();
+                    return Ok(Self::disabled());
                 }
             }
         } else {
@@ -253,9 +268,6 @@ impl IndexHelper {
             match spawn_one(&bin, "title", &title_out, language) {
                 Ok(j) => Some(j),
                 Err(e) => {
-                    eprintln!(
-                        "[zimwriterfs] xapianbuilder title spawn failed: {e}; skipping indexes"
-                    );
                     if let Some(mut fulltext) = fulltext {
                         fulltext.stdin.take();
                         let stderr_thread = fulltext.stderr_thread.take();
@@ -264,16 +276,25 @@ impl IndexHelper {
                             let _ = t.join();
                         }
                     }
-                    return Self::disabled();
+                    if explicit_or_env {
+                        return Err(zimru::Error::Io(std::io::Error::new(
+                            e.kind(),
+                            format!("xapianbuilder title spawn failed ({}): {e}", bin.display()),
+                        )));
+                    }
+                    eprintln!(
+                        "[zimwriterfs] xapianbuilder title spawn failed: {e}; skipping indexes"
+                    );
+                    return Ok(Self::disabled());
                 }
             }
         } else {
             None
         };
 
-        IndexHelper {
+        Ok(IndexHelper {
             state: State::Active { fulltext, title },
-        }
+        })
     }
 
     /// Feed one entry to the title index. Always called for content
@@ -319,15 +340,17 @@ impl IndexHelper {
     }
 
     /// Close stdin on both children, wait, and return the produced
-    /// blobs (as temp-file references — see [`IndexBlob::add_to`]). On
-    /// any error returns an empty Vec — the caller proceeds without
-    /// indexes, matching libzim's "indexes are best-effort" posture.
-    pub fn finish(mut self, verbose: bool) -> Vec<IndexBlob> {
+    /// blobs (as temp-file references — see [`IndexBlob::add_to`]).
+    /// If a spawned `xapianbuilder` child crashes, exits non-zero, drops
+    /// its stdin pipe mid-feed, or fails to produce an index file after
+    /// receiving documents, returns an error so callers fail closed rather
+    /// than silently shipping an unindexed or half-indexed archive.
+    pub fn finish(mut self, verbose: bool) -> Result<Vec<IndexBlob>, zimru::Error> {
         // Take the state out so the `Drop` impl (which kills children
         // on early-error paths) sees `Disabled` and no-ops.
         let State::Active { fulltext, title } = std::mem::replace(&mut self.state, State::Disabled)
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
 
         // Close stdin pipes so the children see EOF and finalise.
@@ -337,49 +360,99 @@ impl IndexHelper {
         }
 
         let mut blobs = Vec::with_capacity(jobs.len());
+        let mut first_err: Option<zimru::Error> = None;
+        let record_err = |slot: &mut Option<zimru::Error>, msg: String| {
+            eprintln!("[zimwriterfs] {msg}");
+            if slot.is_none() {
+                *slot = Some(zimru::Error::Io(std::io::Error::other(msg)));
+            }
+        };
+
         for mut job in jobs {
             let url = job.url;
             let out_path = job.out_path.clone();
+            let docs_fed = job.docs_fed;
+            let feed_error = job.feed_error.take();
             let status = job.child.wait();
             let stderr = job.take_stderr();
+            let stderr_tail = String::from_utf8_lossy(&stderr);
+            let stderr_trimmed = stderr_tail.trim_end();
             match status {
-                Ok(status) if status.success() => match std::fs::metadata(&out_path) {
-                    Ok(m) if m.len() > 0 => {
-                        if verbose {
-                            eprintln!("[zimwriterfs] xapianbuilder {url}: {} bytes", m.len());
+                Ok(status) if status.success() => {
+                    if let Some(feed_err) = feed_error {
+                        let detail = if stderr_trimmed.is_empty() {
+                            feed_err
+                        } else {
+                            format!("{feed_err}: {stderr_trimmed}")
+                        };
+                        record_err(&mut first_err, detail);
+                        continue;
+                    }
+                    match std::fs::metadata(&out_path) {
+                        Ok(m) if m.len() > 0 => {
+                            if verbose {
+                                eprintln!("[zimwriterfs] xapianbuilder {url}: {} bytes", m.len());
+                            }
+                            blobs.push(IndexBlob {
+                                url,
+                                mimetype: "application/octet-stream+xapian",
+                                path: out_path,
+                                size: m.len(),
+                            });
                         }
-                        blobs.push(IndexBlob {
-                            url,
-                            mimetype: "application/octet-stream+xapian",
-                            path: out_path,
-                            size: m.len(),
-                        });
-                    }
-                    Ok(_) => {
-                        if verbose {
-                            eprintln!("[zimwriterfs] xapianbuilder {url}: empty output, skipping");
+                        Ok(_) if docs_fed == 0 => {
+                            if verbose {
+                                eprintln!(
+                                    "[zimwriterfs] xapianbuilder {url}: empty output for 0 docs, skipping"
+                                );
+                            }
+                        }
+                        Ok(_) => {
+                            record_err(
+                                &mut first_err,
+                                format!(
+                                    "xapianbuilder {url} produced empty output after {docs_fed} documents"
+                                ),
+                            );
+                        }
+                        Err(e) if docs_fed == 0 && e.kind() == std::io::ErrorKind::NotFound => {
+                            if verbose {
+                                eprintln!(
+                                    "[zimwriterfs] xapianbuilder {url}: no output for 0 docs, skipping"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            record_err(
+                                &mut first_err,
+                                format!(
+                                    "xapianbuilder {url}: cannot stat {}: {e}",
+                                    out_path.display()
+                                ),
+                            );
                         }
                     }
-                    Err(e) => {
-                        eprintln!(
-                            "[zimwriterfs] xapianbuilder {url}: cannot stat {}: {e}",
-                            out_path.display()
-                        );
-                    }
-                },
+                }
                 Ok(status) => {
-                    eprintln!(
-                        "[zimwriterfs] xapianbuilder {url} exited {}: {}",
-                        status,
-                        String::from_utf8_lossy(&stderr).trim_end()
-                    );
+                    let msg = if stderr_trimmed.is_empty() {
+                        format!("xapianbuilder {url} exited {status}")
+                    } else {
+                        format!("xapianbuilder {url} exited {status}: {stderr_trimmed}")
+                    };
+                    record_err(&mut first_err, msg);
                 }
                 Err(e) => {
-                    eprintln!("[zimwriterfs] xapianbuilder {url} wait failed: {e}");
+                    record_err(
+                        &mut first_err,
+                        format!("xapianbuilder {url} wait failed: {e}"),
+                    );
                 }
             }
         }
-        blobs
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(blobs)
     }
 }
 
@@ -404,6 +477,7 @@ fn write_raw(job: &mut Job, buf: &[u8]) {
     if job.stdin.is_none() {
         return;
     }
+    job.docs_fed += 1;
     // A child that already exited will never drain the pipe again —
     // stop feeding instead of blocking in `write_all` once the 64 KB
     // pipe buffer fills. A dead direct child is normally caught by the
@@ -416,10 +490,9 @@ fn write_raw(job: &mut Job, buf: &[u8]) {
     if job.writes_since_liveness_check >= 256 {
         job.writes_since_liveness_check = 0;
         if let Ok(Some(status)) = job.child.try_wait() {
-            eprintln!(
-                "[zimwriterfs] xapianbuilder {} exited early ({status}); disabling feed",
-                job.url
-            );
+            let msg = format!("xapianbuilder {} exited early ({status})", job.url);
+            eprintln!("[zimwriterfs] {msg}; disabling feed");
+            job.feed_error.get_or_insert(msg);
             job.stdin.take();
             return;
         }
@@ -428,10 +501,12 @@ fn write_raw(job: &mut Job, buf: &[u8]) {
         return;
     };
     if let Err(e) = stdin.write_all(buf) {
-        eprintln!(
-            "[zimwriterfs] xapianbuilder {} stdin write failed: {e} (child likely exited)",
+        let msg = format!(
+            "xapianbuilder {} stdin write failed: {e} (child likely exited)",
             job.url
         );
+        eprintln!("[zimwriterfs] {msg}");
+        job.feed_error.get_or_insert(msg);
         // Drop the stdin handle — no point writing further.
         job.stdin.take();
     }
@@ -495,6 +570,8 @@ fn spawn_one(
         stdin,
         stderr_thread,
         writes_since_liveness_check: 0,
+        docs_fed: 0,
+        feed_error: None,
         out_path: out_path.to_path_buf(),
         url,
     })
@@ -502,12 +579,12 @@ fn spawn_one(
 
 fn resolve_binary(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        return p.exists().then(|| p.to_path_buf());
+        return p.is_file().then(|| p.to_path_buf());
     }
-    if let Ok(env_path) = std::env::var("XAPIANBUILDER") {
-        let p = PathBuf::from(env_path);
-        if p.exists() {
-            return Some(p);
+    if let Some(env_path) = std::env::var_os("XAPIANBUILDER") {
+        if !env_path.is_empty() {
+            let p = PathBuf::from(env_path);
+            return p.is_file().then_some(p);
         }
     }
     // Fall back to PATH lookup.

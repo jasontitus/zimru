@@ -137,6 +137,23 @@ fn caller_limits_apply_to_counts_metadata_and_cluster_materialization() {
     assert_eq!(item.read_at(1020, &mut tail).unwrap(), 4);
     assert_eq!(&tail, b"tail");
     assert!(item.get_data().is_err());
+    assert!(matches!(
+        item.bytes(),
+        Err(zimru::Error::Decompression(ref msg)) if msg == "stored cluster exceeds byte limit"
+    ));
+    let decoded_only = open(ArchiveLimits {
+        cluster: Some(ClusterReadLimits {
+            max_stored_bytes: 2048,
+            max_decoded_bytes: 512,
+            ..cluster
+        }),
+        ..policy
+    })
+    .unwrap();
+    assert!(matches!(
+        decoded_only.get_bytes("index"),
+        Err(zimru::Error::Truncated(_))
+    ));
     assert!(archive.cluster(0).is_err());
     assert!(archive
         .cluster_with_limits(

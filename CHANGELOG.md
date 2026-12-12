@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `cffi`: every `extern "C"` FFI entry point is wrapped in `std::panic::catch_unwind`
+  so a Rust panic cannot unwind across the C ABI boundary, and
+  `zimru_archive_metadata` recovers from poisoned locks instead of panicking.
+- `archive` / `cluster`: `ArchiveLimits::default()` now applies a safe default
+  cluster decode limit and shared concurrent in-flight decode budget,
+  `set_cluster_cache_max_bytes(0)` evicts the last cached cluster, and
+  `zimru_archive_open_with_limits` exposes bounded opening to C callers.
+- `zimwriterfs -x/--inflateHtml`: bounds decompressed HTML output with `.take`
+  so gzip bombs fail cleanly instead of exhausting memory.
+- `writer`: `Creator::write_to` / `Streamer` now write to a sibling temporary
+  file, `sync_all()`, and atomically rename on finalize (cleaning up on abort
+  or drop instead of truncating the destination in place); entry-key
+  deduplication uses `chksum-hash-sha2-256` instead of unkeyed MD5.
 - Archive reads, writer checksums and post-write verification use the original
   file handle. The optional `legacy-mmap` feature retains `Archive::from_mmap`.
 - Added per-archive admission and per-cluster decode limits, plus Rust and C
@@ -29,6 +42,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `github-actions`.
 
 ### Added
+- `archive`: `MultiPartInput` unlocks `.zimaa`/`.zimab` split-archive reading
+  on `Archive::from_positioned`; `Storage` deterministically pre-pins top
+  binary-search pivot pages at open; `Cluster` stores `Arc<Vec<u8>>` zero-copy
+  and uncompressed `get_bytes` / `Item::get_data` fast-path direct positioned
+  reads.
+- `writer` / `cffi`: `Streamer::finalize` streams tables through a bounded
+  `BufWriter` instead of a single contiguous `Vec<u8>`, and `cffi::creator`
+  propagates item size hints so C callers can use streaming compression.
+- `cli` / `build`: `zimwriterfs`, `zimrecreate`, and `zimru` reject invalid
+  numeric flags with exit code 2; `zimcheck -W` enforces its worker pool;
+  `zimwriterfs`/`zimrecreate` fail closed when an explicit `xapianbuilder`
+  path is invalid or the child exits non-zero; `build.rs` writes generated
+  headers inside `OUT_DIR` unless explicitly requested.
 - `writer`: `Creator::set_streaming_encode_threshold` to override the
   256 MiB chunked-item streaming-encode cutoff (used by tests and
   memory-constrained builds).

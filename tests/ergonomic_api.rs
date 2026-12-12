@@ -489,3 +489,59 @@ fn entry_display_format() {
     assert_eq!(format!("{fruit}"), "↪ C/fruit \"Fruit\"");
     let _ = std::fs::remove_file(p);
 }
+
+#[test]
+fn uncompressed_item_bytes_and_text_bypass_cluster_cache() {
+    let z = build_test_zim();
+    let p = write_tmp(&z);
+    let a = Archive::open(&p).unwrap();
+
+    assert_eq!(a.get_bytes("apple").unwrap(), b"An apple.");
+    assert_eq!(a.get_text("banana").unwrap(), "A banana.");
+    let item = a.get_item("apple").unwrap();
+    assert_eq!(item.bytes().unwrap(), b"An apple.");
+    assert_eq!(item.text().unwrap(), "An apple.");
+    assert_eq!(a.get_metadata("Title").unwrap(), b"Demo");
+    assert_eq!(
+        a.cluster_cache_stats().entries,
+        0,
+        "uncompressed direct reads should not populate cluster_cache"
+    );
+    assert!(matches!(
+        a.blob_direct_access(0, 999),
+        Err(Error::BadBlobIndex { cluster: 0, blob: 999, .. })
+    ));
+    let _ = std::fs::remove_file(p);
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn setting_cluster_cache_max_bytes_to_zero_evicts_all_cached_clusters() {
+    use zimru::writer::{Creator, Item};
+    use zimru::Compression;
+
+    let p = write_tmp(&[]);
+    let _ = std::fs::remove_file(&p);
+    let mut c = Creator::new();
+    c.set_compression(Compression::Zstd);
+    c.try_add_item(Item::new("alpha", "Alpha", "text/plain", b"alpha payload".to_vec()))
+        .unwrap();
+    c.write_to(&p).unwrap();
+
+    let a = Archive::open(&p).unwrap();
+    assert_eq!(a.get_bytes("alpha").unwrap(), b"alpha payload");
+    assert!(a.cluster_cache_stats().entries >= 1);
+    assert!(a.cluster_cache_stats().current_bytes > 0);
+
+    a.set_cluster_cache_max_bytes(0);
+    let stats = a.cluster_cache_stats();
+    assert_eq!(stats.max_bytes, 0);
+    assert_eq!(stats.entries, 0);
+    assert_eq!(stats.current_bytes, 0);
+
+    // Subsequent reads still succeed without retaining cached clusters.
+    assert_eq!(a.get_bytes("alpha").unwrap(), b"alpha payload");
+    assert_eq!(a.cluster_cache_stats().entries, 0);
+    assert_eq!(a.cluster_cache_stats().current_bytes, 0);
+    let _ = std::fs::remove_file(p);
+}

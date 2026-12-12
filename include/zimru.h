@@ -156,7 +156,7 @@ typedef struct zimru_archive_t zimru_archive_t;
 
 /**
  * Opaque blob handle wrapping a [`crate::Blob`]. Holds the underlying
- * `Arc<[u8]>` cluster slice alive so the borrowed pointer returned by
+ * `Arc<Vec<u8>>` cluster slice alive so the borrowed pointer returned by
  * `zimru_blob_data` stays valid until the blob is freed.
  */
 typedef struct zimru_blob_t zimru_blob_t;
@@ -913,6 +913,24 @@ bool zimru_creator_begin_item(struct zimru_creator_t *c,
                               const char *mimetype,
                               uintptr_t size_hint,
                               struct zimru_error_t **err);
+
+/**
+ * Begin a chunked item with a known exact byte length, enabling the
+ * bounded-memory streaming Zstandard / raw cluster path on large items
+ * (>= 256 MiB by default) without buffering the full body in RAM.
+ *
+ * `compress_override`: `-1` uses the creator default, `0` forces raw
+ * storage, and `1` forces the creator's configured compression.
+ */
+
+bool zimru_creator_begin_item_exact(struct zimru_creator_t *c,
+                                    uint8_t namespace_,
+                                    const char *path,
+                                    const char *title,
+                                    const char *mimetype,
+                                    uint64_t exact_size,
+                                    int8_t compress_override,
+                                    struct zimru_error_t **err);
 
 /**
  * Append a chunk of body bytes to the in-flight chunked item.

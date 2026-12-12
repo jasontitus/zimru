@@ -16,24 +16,26 @@
 /// v4 layout), so consumers that validate the variant won't reject it.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_uuid_generate(seed: *const u8, seed_len: usize, out: *mut u8) {
-    if out.is_null() || seed_len > isize::MAX as usize {
-        return;
-    }
-    let bytes: &[u8] = if seed_len == 0 {
-        &[]
-    } else if seed.is_null() {
-        return;
-    } else {
-        std::slice::from_raw_parts(seed, seed_len)
-    };
-    let mut h = md5::Context::new();
-    h.consume(bytes);
-    let mut digest: [u8; 16] = h.finalize().0;
-    // RFC 4122-style version/variant nibbles so downstream UUID
-    // validators don't reject the value.
-    digest[6] = (digest[6] & 0x0f) | 0x40; // version 4
-    digest[8] = (digest[8] & 0x3f) | 0x80; // variant 10xx
-    std::ptr::copy_nonoverlapping(digest.as_ptr(), out, 16);
+    crate::cffi::error::ffi_catch_infallible((), || {
+        if out.is_null() || seed_len > isize::MAX as usize {
+            return;
+        }
+        let bytes: &[u8] = if seed_len == 0 {
+            &[]
+        } else if seed.is_null() {
+            return;
+        } else {
+            std::slice::from_raw_parts(seed, seed_len)
+        };
+        let mut h = md5::Context::new();
+        h.consume(bytes);
+        let mut digest: [u8; 16] = h.finalize().0;
+        // RFC 4122-style version/variant nibbles so downstream UUID
+        // validators don't reject the value.
+        digest[6] = (digest[6] & 0x0f) | 0x40; // version 4
+        digest[8] = (digest[8] & 0x3f) | 0x80; // variant 10xx
+        std::ptr::copy_nonoverlapping(digest.as_ptr(), out, 16);
+    });
 }
 
 #[cfg(test)]

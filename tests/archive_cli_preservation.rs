@@ -470,3 +470,74 @@ fn split_stops_at_supported_zz_suffix_and_rejects_more_parts_before_writing() {
     assert!(!part_path(&other_prefix, 0).exists());
     assert!(!dir.path("overflow.zimaaa").exists());
 }
+
+#[test]
+fn clis_reject_invalid_numeric_and_extra_arguments_with_exit_code_2() {
+    let dir = TempDir::new();
+    let source = dir.path("source.zim");
+    let (bytes, _) = modern_fixture(2, 32);
+    fs::write(&source, &bytes).unwrap();
+    let dest = dir.path("dest.zim");
+
+    for (bin, bad_args) in [
+        (
+            env!("CARGO_BIN_EXE_zimwriterfs"),
+            vec!["--threads", "0", "in", "out.zim"],
+        ),
+        (
+            env!("CARGO_BIN_EXE_zimwriterfs"),
+            vec!["--clusterSize=abc", "in", "out.zim"],
+        ),
+        (
+            env!("CARGO_BIN_EXE_zimwriterfs"),
+            vec!["--cluster-by=bogus", "in", "out.zim"],
+        ),
+        (env!("CARGO_BIN_EXE_zimwriterfs"), vec!["--title"]),
+        (
+            env!("CARGO_BIN_EXE_zimrecreate"),
+            vec![source.to_str().unwrap(), dest.to_str().unwrap(), "--threads", "0"],
+        ),
+        (
+            env!("CARGO_BIN_EXE_zimrecreate"),
+            vec![
+                source.to_str().unwrap(),
+                dest.to_str().unwrap(),
+                "--cluster-size",
+                "0",
+            ],
+        ),
+        (
+            env!("CARGO_BIN_EXE_zimrecreate"),
+            vec![source.to_str().unwrap(), dest.to_str().unwrap(), "extra.zim"],
+        ),
+        (
+            env!("CARGO_BIN_EXE_zimcheck"),
+            vec!["-W", "0", source.to_str().unwrap()],
+        ),
+        (
+            env!("CARGO_BIN_EXE_zimcheck"),
+            vec!["--threads=nope", source.to_str().unwrap()],
+        ),
+        (
+            env!("CARGO_BIN_EXE_zimcheck"),
+            vec![source.to_str().unwrap(), "extra.zim"],
+        ),
+        (
+            env!("CARGO_BIN_EXE_zimru"),
+            vec!["list", source.to_str().unwrap(), "--limit", "nope"],
+        ),
+        (
+            env!("CARGO_BIN_EXE_zimru"),
+            vec!["readall", source.to_str().unwrap(), "--bogus"],
+        ),
+    ] {
+        let out = Command::new(bin).args(&bad_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 for `{bin}` {bad_args:?}, got {:?} (stderr: {})",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

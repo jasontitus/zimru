@@ -139,9 +139,30 @@ fn builds_zim_without_indexes_when_helper_missing() {
     let zim_path = dir.join("out.zim");
 
     // Point at a path that definitely doesn't exist; the writer
-    // should warn and proceed.
+    // should warn on stderr (even without --verbose) and proceed.
     let bogus = PathBuf::from("/nonexistent/xapianbuilder");
-    build_zim(&html_dir, &zim_path, Some(&bogus));
+    let mut cmd = Command::new(zimwriterfs_bin());
+    cmd.args([
+        "--welcome=index.html",
+        "--illustration=icon48.png",
+        "--language=eng",
+        "--name=demo",
+        "--title=Demo",
+        "--description=demo",
+        "--creator=test",
+        "--publisher=test",
+    ])
+    .arg("--xapianbuilder-path")
+    .arg(&bogus)
+    .arg(&html_dir)
+    .arg(&zim_path);
+    let out = cmd.output().expect("zimwriterfs spawn");
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("xapianbuilder"),
+        "expected missing explicit helper warning on stderr; got: {stderr}"
+    );
 
     let entries = list_x_namespace(&zim_path);
     // Listing index is auto-emitted by the writer, so it's fine if
@@ -233,4 +254,52 @@ fn without_indexes_flag_skips_both_indexes() {
     let entries = list_x_namespace(&zim_path);
     assert!(!entries.contains(&"fulltext/xapian".to_string()));
     assert!(!entries.contains(&"title/xapian".to_string()));
+}
+
+#[cfg(unix)]
+#[test]
+fn spawned_xapianbuilder_failure_aborts_build_without_partial_zim() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = workdir("failing_xb");
+    let html_dir = dir.join("html");
+    std::fs::create_dir_all(&html_dir).unwrap();
+    write_minimal_corpus(&html_dir);
+
+    for (name, script) in [
+        ("nonzero", "#!/bin/sh\ncat >/dev/null\necho 'boom' >&2\nexit 1\n"),
+        ("empty_output", "#!/bin/sh\ncat >/dev/null\n: > \"$5\"\nexit 0\n"),
+    ] {
+        let helper = dir.join(format!("helper-{name}.sh"));
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let zim_path = dir.join(format!("{name}.zim"));
+        let out = Command::new(zimwriterfs_bin())
+            .args([
+                "--welcome=index.html",
+                "--illustration=icon48.png",
+                "--language=eng",
+                "--name=demo",
+                "--title=Demo",
+                "--description=demo",
+                "--creator=test",
+                "--publisher=test",
+            ])
+            .arg("--xapianbuilder-path")
+            .arg(&helper)
+            .arg(&html_dir)
+            .arg(&zim_path)
+            .output()
+            .expect("zimwriterfs spawn");
+        assert!(
+            !out.status.success(),
+            "expected {name} helper failure to fail zimwriterfs"
+        );
+        assert!(
+            !zim_path.exists(),
+            "failed build must not leave output ZIM at {}",
+            zim_path.display()
+        );
+    }
 }

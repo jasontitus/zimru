@@ -143,18 +143,55 @@ fn main() -> ExitCode {
             "-D" | "--details" => o.details = true,
             "-B" | "--progress" => o.progress = true,
             "-J" | "--json" => o.json = true,
-            _ if a.starts_with("-W") || a == "--threads" => {
-                // Accept but ignore; we currently single-thread.
-                if a == "--threads" || a == "-W" {
+            _ if a.starts_with("-W") || a == "--threads" || a.starts_with("--threads=") => {
+                let raw = if let Some(rest) = a.strip_prefix("--threads=") {
+                    rest
+                } else if let Some(rest) = a.strip_prefix("-W") {
+                    if rest.is_empty() {
+                        i += 1;
+                        match args.get(i) {
+                            Some(v) => v.as_str(),
+                            None => {
+                                eprintln!("zimcheck: option `{a}` requires a thread count");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    } else {
+                        rest.strip_prefix('=').unwrap_or(rest)
+                    }
+                } else {
                     i += 1;
+                    match args.get(i) {
+                        Some(v) => v.as_str(),
+                        None => {
+                            eprintln!("zimcheck: option `{a}` requires a thread count");
+                            return ExitCode::from(2);
+                        }
+                    }
+                };
+                match raw.parse::<usize>().ok().filter(|&n| n >= 1) {
+                    Some(n) => {
+                        let _ = rayon::ThreadPoolBuilder::new()
+                            .num_threads(n)
+                            .build_global();
+                    }
+                    None => {
+                        eprintln!("zimcheck: invalid thread count `{raw}`");
+                        return ExitCode::from(2);
+                    }
                 }
             }
-            _ if a.starts_with("--threads=") => {}
             _ if a.starts_with('-') => {
                 eprintln!("zimcheck: unknown option `{a}`");
                 return ExitCode::from(2);
             }
-            _ => o.file = Some(a.clone()),
+            _ => {
+                if o.file.is_some() {
+                    eprintln!("zimcheck: unexpected positional argument `{a}`");
+                    return ExitCode::from(2);
+                }
+                o.file = Some(a.clone());
+            }
         }
         i += 1;
     }
@@ -197,7 +234,7 @@ fn main() -> ExitCode {
 
 fn print_help() {
     println!(
-        "Zimcheck checks the quality of a ZIM file.\n\nUsage:\n  zimcheck [options] [ZIMFILE]\n\nOptions:\n -A --all             run all tests. Default if no flags are given.\n -0 --empty           Empty content\n -C --checksum        Internal CheckSum Test\n -I --integrity       Low-level correctness/integrity checks\n -M --metadata        MetaData Entries\n -F --favicon         Favicon\n -P --main            Main page\n -R --redundant       Redundant data check\n -U --url_internal    URL check - Internal URLs\n -X --url_external    URL check - External URLs\n -D --details         Details of error\n -B --progress        Print progress report\n -J --json            Output in JSON format\n -H --help            Displays Help\n -V --version         Displays software version\n -L --redirect_loop   Checks for the existence of redirect loops\n -W --threads=N       count of threads to utilize (default: 1)\n"
+        "Zimcheck checks the quality of a ZIM file.\n\nUsage:\n  zimcheck [options] [ZIMFILE]\n\nOptions:\n -A --all             run all tests. Default if no flags are given.\n -0 --empty           Empty content\n -C --checksum        Internal CheckSum Test\n -I --integrity       Low-level correctness/integrity checks\n -M --metadata        MetaData Entries\n -F --favicon         Favicon\n -P --main            Main page\n -R --redundant       Redundant data check\n -U --url_internal    URL check - Internal URLs\n -X --url_external    URL check - External URLs\n -D --details         Details of error\n -B --progress        Print progress report\n -J --json            Output in JSON format\n -H --help            Displays Help\n -V --version         Displays software version\n -L --redirect_loop   Checks for the existence of redirect loops\n -W --threads=N       count of threads to utilize (default: all logical CPUs)\n"
     );
 }
 
