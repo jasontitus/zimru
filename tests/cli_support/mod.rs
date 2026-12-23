@@ -53,8 +53,8 @@ pub enum Body {
 pub struct Zim {
     legacy: bool,
     main: Option<String>,
-    /// `(namespace/path, mimetype, body)`.
-    records: Vec<(String, &'static str, Body)>,
+    /// `(namespace/path, mimetype, body, title)`.
+    records: Vec<(String, &'static str, Body, String)>,
 }
 
 impl Zim {
@@ -79,7 +79,14 @@ impl Zim {
     }
 
     pub fn add(mut self, url: &str, mime: &'static str, body: Body) -> Self {
-        self.records.push((url.into(), mime, body));
+        self.records.push((url.into(), mime, body, String::new()));
+        self
+    }
+
+    /// Give the entry added last a title of its own. The title pointer list
+    /// stays in path order.
+    pub fn titled(mut self, title: &str) -> Self {
+        self.records.last_mut().unwrap().3 = title.into();
         self
     }
 
@@ -110,7 +117,7 @@ impl Zim {
         };
         let mut dirents = Vec::new();
         let mut clusters: Vec<Vec<u8>> = Vec::new();
-        for (url, mime, body) in &self.records {
+        for (url, mime, body, title) in &self.records {
             let (namespace, path) = url.split_once('/').unwrap();
             let mime = match body {
                 Body::Redirect(_) | Body::RedirectIndex(_) => 0xffff,
@@ -138,7 +145,9 @@ impl Zim {
                 Body::Deleted => {}
             }
             dirent.extend(path.as_bytes());
-            dirent.extend([0, 0]); // empty title: same as the path
+            dirent.push(0);
+            dirent.extend(title.as_bytes()); // empty: same as the path
+            dirent.push(0);
             dirents.push(dirent);
         }
 

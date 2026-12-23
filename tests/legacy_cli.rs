@@ -69,7 +69,7 @@ fn zimcheck_inspects_every_content_namespace() {
         "B/Missing",
         "article 'B/Page'",
         "I/empty.png",
-        "Redirect loop at: A/loop",
+        "Redirect loop exists from entry A/loop\n",
     ] {
         assert!(report.contains(expected), "{expected}: {report}");
     }
@@ -103,9 +103,54 @@ fn zimdump_addresses_entries_by_url_and_by_listed_index() {
         let shown = succeed(run(ZIMDUMP, &["show", selector], &zim));
         assert_eq!(shown, body, "{selector}");
     }
-    let details = succeed(run(ZIMDUMP, &["list", "--details", "--url=Alias"], &zim));
+    let details = succeed(run(ZIMDUMP, &["list", "--url=Alias"], &zim));
     assert!(details.contains("* idx:            2\n"), "{details}");
     assert!(details.contains("* redirect index: 3\n"), "{details}");
+    // `--ns` narrows a listing without renumbering it.
+    let icons = succeed(run(ZIMDUMP, &["list", "--details", "--ns=I"], &zim));
+    assert!(icons.contains("* idx:            4\n"), "{icons}");
+    let shown = succeed(run(ZIMDUMP, &["show", "--ns=I", "--idx=4"], &zim));
+    assert_eq!(shown, "pixels");
+    exits_with(255, run(ZIMDUMP, &["show", "--ns=I", "--idx=0"], &zim));
+}
+
+/// Links and `--url` may leave the namespace out; a listed path wins over
+/// an article whose name starts like one.
+#[test]
+fn paths_without_a_namespace_are_found_like_upstream() {
+    let dir = TempDir::new();
+    let links = "<a href=\"../s.css\"><a href=\"../pic.png\"><a href=\"../About\">";
+    let good = archive()
+        .html("A/Links", links)
+        .html("A/I/pic.png", "article");
+    let zim = saved(&dir, good);
+    succeed(run(ZIMCHECK, &["-U"], &zim));
+    for (selector, body) in [
+        ("--url=pic.png", "pixels"),
+        ("--url=I/pic.png", "pixels"),
+        ("--url=A/I/pic.png", "article"),
+        ("--url=M/Title", "A title"),
+    ] {
+        let shown = succeed(run(ZIMDUMP, &["show", selector], &zim));
+        assert_eq!(shown, body, "{selector}");
+    }
+    exits_with(255, run(ZIMDUMP, &["show", "--url=Title"], &zim));
+    let broken = archive().html("A/Links", "<a href=\"../Title\">x</a>");
+    exits_with(1, run(ZIMCHECK, &["-U"], &saved(&dir, broken)));
+}
+
+#[test]
+fn support_files_may_be_empty_and_icons_live_in_two_namespaces() {
+    let dir = TempDir::new();
+    let zim = saved(&dir, archive().blob("-/empty.js", "text/plain", ""));
+    succeed(run(ZIMCHECK, &["-0"], &zim));
+    let info = succeed(run(ZIMDUMP, &["info"], &zim));
+    assert!(info.contains("favicon: -\n"), "{info}");
+    exits_with(1, run(ZIMCHECK, &["-F"], &zim));
+    let zim = saved(&dir, archive().redirect("-/favicon", "I/pic.png"));
+    succeed(run(ZIMCHECK, &["-F"], &zim));
+    let info = succeed(run(ZIMDUMP, &["info"], &zim));
+    assert!(info.contains("favicon: I/pic.png\n"), "{info}");
 }
 
 #[test]
@@ -131,7 +176,7 @@ fn zimdump_export_keeps_the_directory_layout_links_rely_on() {
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), body, "{path}");
     }
     let alias = fs::read_to_string(root.join("A/Alias")).unwrap();
-    assert!(alias.contains("url=../A/Home\""), "{alias}");
+    assert!(alias.contains("url=Home\""), "{alias}");
     #[cfg(unix)]
     {
         succeed(dump(&["--redirect"]));

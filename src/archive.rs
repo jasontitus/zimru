@@ -42,8 +42,9 @@ pub trait PositionedInput: std::fmt::Debug + Send + Sync {
     fn read_exact_at(&self, offset: u64, destination: &mut [u8]) -> io::Result<()>;
 }
 
-/// Maximum redirect chain depth before bailing out.
-const MAX_REDIRECTS: usize = 16;
+/// Redirects followed before a chain counts as a loop. Real chains are short;
+/// the limit only bounds the work a crafted archive can cause.
+const MAX_REDIRECTS: usize = 1024;
 
 /// Upper binary-search tree levels eligible to claim permanent `OnceLock`
 /// page slots in [`Storage`]. Deeper probes check pinned pages first and

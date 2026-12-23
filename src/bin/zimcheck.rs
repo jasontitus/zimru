@@ -9,14 +9,17 @@
 //! |------|-----------|-------------|
 //! | -C   | checksum  | ✓ (md5 of bytes preceding the trailing 16-byte digest) |
 //! | -I   | integrity | ✓ (header sanity, every cluster parses, every dirent parses, all pointer lists in-bounds) |
-//! | -0   | empty     | ✓ (any item with size 0 in a content namespace) |
-//! | -M   | metadata  | ✓ (presence of mandatory metadata keys) |
-//! | -F   | favicon   | ✓ (M/Illustration_48x48@1) |
+//! | -0   | empty     | ✓ (any item with size 0 in `C`, or in `A`, `C` or `I` of a legacy archive) |
+//! | -M   | metadata  | ✓ (mandatory keys, value lengths and formats, MIME types) |
+//! | -F   | favicon   | ✓ (M/Illustration_48x48@1, or favicon[.png] in `-` or `I`) |
 //! | -P   | main page | ✓ (header has main, follows redirect, item resolves) |
 //! | -R   | redundant | ✓ (md5 every blob; report duplicates) |
 //! | -L   | redirect  | ✓ (loops detected and reported) |
-//! | -U   | url_internal | ⚠ best effort (parses href/src targets in HTML and reports broken ones) |
-//! | -X   | url_external | ✓ (counts only, no network IO; matches upstream behavior of not actually fetching) |
+//! | -U   | url_internal | ✓ (href/src targets in HTML that are missing, absolute or out of bounds; empty ones are warnings) |
+//! | -X   | url_external | ✓ (src targets outside the archive; no network IO) |
+//!
+//! Rules and messages follow zim-tools 3.8.0, observed by running it; the
+//! intended differences are listed in `docs/zim-tools-3.8.0.md`.
 //!
 //! Output:
 //!   default = upstream-style `[INFO]` / `[WARNING]` / `[ERROR]` lines plus a
@@ -24,12 +27,14 @@
 //!   -J     = JSON (matches upstream's top-level shape: zimcheck_version,
 //!            checks, file_name, file_uuid, status, logs).
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use zimru::{Archive, DirectoryRecord, Dirent, Error};
+use unicode_segmentation::UnicodeSegmentation;
+use zimru::{Archive, DirectoryRecord, Dirent, Error, NS_METADATA};
 
 #[path = "_args.rs"]
 mod args;
@@ -71,6 +76,22 @@ impl Check {
             Check::Redirect => "redirect",
         }
     }
+    /// What the text report calls the check in front of its findings.
+    fn title(self) -> &'static str {
+        match self {
+            Check::Checksum => "Checksum",
+            Check::Integrity => "Integrity",
+            Check::Empty => "Empty Article",
+            Check::Metadata => "Metadata",
+            Check::Favicon => "Favicon",
+            Check::MainPage => "Main Page",
+            Check::Redundant => "Redundant Data",
+            Check::UrlInternal => "Internal URL",
+            Check::UrlExternal => "External URL",
+            Check::UrlEmpty => "Empty link",
+            Check::Redirect => "Redirect Loop",
+        }
+    }
     fn all() -> Vec<Check> {
         vec![
             Check::Checksum,
@@ -93,6 +114,7 @@ struct Opts {
     checks: HashSet<Check>,
     all: bool,
     json: bool,
+    quick: bool,
     file: Option<String>,
 }
 
@@ -152,6 +174,7 @@ fn main() -> ExitCode {
             // accepted so upstream command lines keep working (see --help).
             "-D" | "--details" | "-B" | "--progress" => {}
             "-J" | "--json" => o.json = true,
+            "-Q" | "--quick" => o.quick = true,
             _ if a.starts_with("-W") || a == "--threads" || a.starts_with("--threads=") => {
                 let raw = if let Some(rest) = a.strip_prefix("--threads=") {
                     rest
@@ -248,7 +271,7 @@ fn split_short_flags(args: Vec<String>) -> Vec<String> {
             && arg.strip_prefix('-').is_some_and(|flags| {
                 flags
                     .bytes()
-                    .all(|flag| b"ACI0MFPRUXLDBJHhV".contains(&flag))
+                    .all(|flag| b"ACI0MFPRUXLDBJQHhV".contains(&flag))
             })
     };
     args.into_iter()
@@ -264,34 +287,29 @@ fn split_short_flags(args: Vec<String>) -> Vec<String> {
 
 fn print_help() {
     println!(
-        "Zimcheck checks the quality of a ZIM file.\n\nUsage:\n  zimcheck [options] [ZIMFILE]\n\nOptions:\n -A --all             run all tests. Default if no flags are given.\n -0 --empty           Empty content\n -C --checksum        Internal CheckSum Test\n -I --integrity       Low-level correctness/integrity checks\n -M --metadata        MetaData Entries\n -F --favicon         Favicon\n -P --main            Main page\n -R --redundant       Redundant data check\n -U --url_internal    URL check - Internal URLs\n -X --url_external    URL check - External URLs\n -D --details         accepted for compatibility, no effect (details are always shown)\n -B --progress        accepted for compatibility, no effect\n -J --json            Output in JSON format\n -H --help            Displays Help\n -V --version         Displays software version\n -L --redirect_loop   Checks for the existence of redirect loops\n -W --threads=N       count of threads to utilize (default: all logical CPUs)\n"
+        "Zimcheck checks the quality of a ZIM file.\n\nUsage:\n  zimcheck [options] [ZIMFILE]\n\nOptions:\n -A --all             run all tests. Default if no flags are given.\n -0 --empty           Empty content\n -C --checksum        Internal CheckSum Test\n -I --integrity       Low-level correctness/integrity checks\n -M --metadata        MetaData Entries\n -F --favicon         Favicon\n -P --main            Main page\n -R --redundant       Redundant data check\n -U --url_internal    URL check - Internal URLs\n -X --url_external    URL check - External URLs\n -D --details         accepted for compatibility, no effect (details are always shown)\n -B --progress        accepted for compatibility, no effect\n -J --json            Output in JSON format\n -Q --quick           Report at most one dangling and one external link per ZIM entry\n -H --help            Displays Help\n -V --version         Displays software version\n -L --redirect_loop   Checks for the existence of redirect loops\n -W --threads=N       count of threads to utilize (default: all logical CPUs)\n"
     );
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Bucket {
-    Info,
-    Warning,
-    Error,
-}
-
-struct LogLine {
-    bucket: Bucket,
-    /// `true` => print with the `[BUCKET]` prefix; `false` => indented body
-    /// line that follows a header in the same bucket.
-    is_header: bool,
-    text: String,
 }
 
 /// Structured payload attached to each log entry, so the JSON output can
 /// reproduce the per-check field shapes upstream emits.
 enum JsonExtra {
     Plain,
+    Checksum {
+        archive_checksum: String,
+    },
+    MainPage {
+        index: u32,
+    },
     /// `-M` findings carry the message twice: once as `message`, once as
     /// `error` (upstream 3.8.0 emits both keys).
     Metadata,
     Empty {
         path: String,
+    },
+    EmptyLinks {
+        article: String,
+        count: usize,
     },
     Redundant {
         path1: String,
@@ -335,14 +353,10 @@ struct Report {
     /// Warnings emitted BEFORE the per-check phase (e.g. "integrity skipped"
     /// from libzim's preamble). Printed right after the preamble `[INFO]`s.
     preamble_warns: Vec<String>,
-    /// Every log line in emission order. zim-tools 3.8.0 interleaves
-    /// findings with the phase headers that produced them (a dangling-link
-    /// error prints inside the "Verifying Articles' content..." phase, not
-    /// in a trailing block), so a single ordered stream is what reproduces
-    /// the report — bucketing by severity the way 3.6.0 did would reorder it.
-    lines: Vec<LogLine>,
-    /// Number of `[ERROR]` header lines emitted; drives Pass/Fail.
-    error_count: usize,
+    /// Every output line in emission order, prefix included. zim-tools 3.8.0
+    /// interleaves findings with the phase headers that produced them, so
+    /// a single ordered stream is what reproduces the report.
+    lines: Vec<String>,
     /// Structured entries used by the JSON renderer (in detection order).
     entries: Vec<JsonLog>,
     elapsed_secs: u64,
@@ -352,71 +366,36 @@ impl Report {
     fn add_preamble_warn<S: Into<String>>(&mut self, s: S) {
         self.preamble_warns.push(s.into());
     }
-    fn add_info<S: Into<String>>(&mut self, s: S) {
-        self.lines.push(LogLine {
-            bucket: Bucket::Info,
-            is_header: true,
-            text: s.into(),
-        });
+    fn add_info(&mut self, text: &str) {
+        self.lines.push(format!("[INFO] {text}"));
     }
-    fn add_info_body<S: Into<String>>(&mut self, s: S) {
-        self.lines.push(LogLine {
-            bucket: Bucket::Info,
-            is_header: false,
-            text: s.into(),
-        });
+    /// A finding that does not fail the archive.
+    fn add_warning(&mut self, check: Check, message: String, extra: JsonExtra) {
+        self.add_finding(check, "WARNING", message, extra);
     }
-    fn add_warn<S: Into<String>>(&mut self, s: S) {
-        self.lines.push(LogLine {
-            bucket: Bucket::Warning,
-            is_header: true,
-            text: s.into(),
-        });
+    fn add_error(&mut self, check: Check, message: String, extra: JsonExtra) {
+        self.add_finding(check, "ERROR", message, extra);
     }
-    /// Record a failure in both reports: `text` is the `[ERROR]` line,
-    /// `message` and `extra` the JSON log entry.
-    fn add_error<S: Into<String>>(
+    /// Record a finding in both reports. As upstream, a message that ends in
+    /// a newline leaves a blank line in the text report.
+    fn add_finding(
         &mut self,
         check: Check,
-        text: S,
+        level: &'static str,
         message: String,
         extra: JsonExtra,
     ) {
-        self.error_count += 1;
-        self.lines.push(LogLine {
-            bucket: Bucket::Error,
-            is_header: true,
-            text: text.into(),
-        });
+        self.lines
+            .push(format!("[{level}] {}: {message}", check.title()));
         self.entries.push(JsonLog {
             check,
-            level: "ERROR",
+            level,
             message,
             extra,
         });
     }
-    /// [`Report::add_error`] for failures with nothing to add to the message.
-    fn add_plain_error<S: Into<String>>(&mut self, check: Check, message: S) {
-        let message = message.into();
-        self.add_error(check, message.clone(), message, JsonExtra::Plain);
-    }
-    fn add_error_body<S: Into<String>>(&mut self, _c: Check, s: S) {
-        self.lines.push(LogLine {
-            bucket: Bucket::Error,
-            is_header: false,
-            text: s.into(),
-        });
-    }
-    /// A bare newline. Upstream terminates each dangling-link block with one.
-    fn add_blank(&mut self) {
-        self.lines.push(LogLine {
-            bucket: Bucket::Info,
-            is_header: false,
-            text: String::new(),
-        });
-    }
     fn has_errors(&self) -> bool {
-        self.error_count > 0
+        self.entries.iter().any(|entry| entry.level == "ERROR")
     }
 
     fn print_text(&self) {
@@ -425,15 +404,8 @@ impl Report {
         for w in &self.preamble_warns {
             println!("[WARNING] {w}");
         }
-        for l in &self.lines {
-            match (l.bucket, l.is_header) {
-                (Bucket::Info, true) => println!("[INFO] {}", l.text),
-                (Bucket::Info, false) => println!("{}", l.text),
-                (Bucket::Warning, true) => println!("[WARNING] {}", l.text),
-                (Bucket::Warning, false) => println!("{}", l.text),
-                (Bucket::Error, true) => println!("[ERROR] {}", l.text),
-                (Bucket::Error, false) => println!("{}", l.text),
-            }
+        for line in &self.lines {
+            println!("{line}");
         }
         println!(
             "[INFO] Overall Test Status: {}",
@@ -495,6 +467,19 @@ impl Report {
                 match &e.extra {
                     JsonExtra::Plain => {
                         println!("      \"message\" : \"{}\"", esc(&e.message));
+                    }
+                    JsonExtra::Checksum { archive_checksum } => {
+                        println!("      \"message\" : \"{}\",", esc(&e.message));
+                        println!("      \"archive_checksum\" : \"{archive_checksum}\"");
+                    }
+                    JsonExtra::MainPage { index } => {
+                        println!("      \"message\" : \"{}\",", esc(&e.message));
+                        println!("      \"main_page_index\" : \"{index}\"");
+                    }
+                    JsonExtra::EmptyLinks { article, count } => {
+                        println!("      \"message\" : \"{}\",", esc(&e.message));
+                        println!("      \"count\" : \"{count}\",");
+                        println!("      \"path\" : \"{}\"", esc(article));
                     }
                     JsonExtra::Metadata => {
                         println!("      \"message\" : \"{}\",", esc(&e.message));
@@ -574,72 +559,87 @@ fn run_checks(file: &str, arc: &Archive, o: &Opts) -> Report {
     }
 
     if o.checks.contains(&Check::Integrity) {
-        report.add_info("Verifying ZIM-archive structure integrity...".to_string());
+        report.add_info("Verifying ZIM-archive structure integrity...");
         if let Err(e) = check_integrity(arc) {
-            report.add_plain_error(
-                Check::Integrity,
-                format!("ZIM file's low level structure is invalid: {e}"),
-            );
+            let message = format!("ZIM file's low level structure is invalid: {e}");
+            report.lines.push(format!("  [ERROR] {message}"));
+            report.entries.push(JsonLog {
+                check: Check::Integrity,
+                level: "ERROR",
+                message,
+                extra: JsonExtra::Plain,
+            });
         }
         // libzim runs checksum as part of integrity, skipping a separate step.
         if o.checks.contains(&Check::Checksum) {
             report.add_info(
-                "Avoiding redundant checksum test (already performed by the integrity check)."
-                    .to_string(),
+                "Avoiding redundant checksum test (already performed by the integrity check).",
             );
         }
     } else if o.checks.contains(&Check::Checksum) {
-        report.add_info("Verifying Internal Checksum...".to_string());
+        report.add_info("Verifying Internal Checksum...");
         match arc.check() {
             Ok(true) => {}
-            Ok(false) => report.add_plain_error(Check::Checksum, "Wrong Checksum"),
-            Err(e) => report.add_plain_error(Check::Checksum, format!("checksum error: {e}")),
+            Ok(false) => {
+                report
+                    .lines
+                    .push("  [ERROR] Wrong Checksum in ZIM archive".to_string());
+                let stored = arc.checksum().map(|digest| hex_lower(&digest));
+                let archive_checksum = stored.unwrap_or_else(|e| e.to_string());
+                report.add_error(
+                    Check::Checksum,
+                    format!("ZIM Archive Checksum in archive: {archive_checksum}\n"),
+                    JsonExtra::Checksum { archive_checksum },
+                );
+            }
+            Err(e) => report.add_error(
+                Check::Checksum,
+                format!("cannot verify: {e}"),
+                JsonExtra::Plain,
+            ),
         }
     }
 
     if o.checks.contains(&Check::Metadata) {
-        report.add_info("Checking metadata...".to_string());
+        report.add_info("Checking metadata...");
         check_metadata(arc, &mut report);
     }
     if o.checks.contains(&Check::Favicon) {
-        report.add_info("Searching for Favicon...".to_string());
+        report.add_info("Searching for Favicon...");
         check_favicon(arc, &mut report);
     }
     if o.checks.contains(&Check::MainPage) {
-        report.add_info("Searching for main page...".to_string());
+        report.add_info("Searching for main page...");
         check_main_page(arc, &mut report);
     }
     // -------- combined per-blob scan --------
     // empty / redundant / internal-url / external-url all need to read every
     // content blob; doing them in a single per-cluster parallel pass
     // (rather than four sequential iterations) is the biggest win on -A.
-    let need_empty = o.checks.contains(&Check::Empty) || o.checks.contains(&Check::UrlEmpty);
-    let need_redundant = o.checks.contains(&Check::Redundant);
-    let need_url_int = o.checks.contains(&Check::UrlInternal);
-    let need_url_ext = o.checks.contains(&Check::UrlExternal);
-    let need_any_content = need_empty || need_redundant || need_url_int || need_url_ext;
+    let wanted = Wanted {
+        empty: o.checks.contains(&Check::Empty),
+        redundant: o.checks.contains(&Check::Redundant),
+        internal: o.checks.contains(&Check::UrlInternal),
+        external: o.checks.contains(&Check::UrlExternal),
+    };
 
     // Upstream prints the content-phase header whenever ANY of the four
     // per-blob checks is selected (including `-R` alone), then emits that
     // phase's findings inline before moving to the next header.
-    if need_any_content {
-        report.add_info("Verifying Articles' content...".to_string());
-        let findings = scan_content(arc, need_empty, need_redundant, need_url_int, need_url_ext);
-        emit_per_entry_findings(
-            &findings,
-            &mut report,
-            need_empty,
-            need_url_int,
-            need_url_ext,
-        );
-        if need_redundant {
-            report.add_info("Searching for redundant articles...".to_string());
-            report.add_info_body("  Verifying Similar Articles for redundancies...".to_string());
+    if wanted.empty || wanted.redundant || wanted.internal || wanted.external {
+        report.add_info("Verifying Articles' content...");
+        let findings = scan_content(arc, wanted);
+        emit_per_entry_findings(&findings, &mut report, o.quick);
+        if wanted.redundant {
+            report.add_info("Searching for redundant articles...");
+            report
+                .lines
+                .push("  Verifying Similar Articles for redundancies...".to_string());
             emit_redundant(&findings, &mut report);
         }
     }
     if o.checks.contains(&Check::Redirect) {
-        report.add_info("Checking for redirect loops...".to_string());
+        report.add_info("Checking for redirect loops...");
         check_redirect_loops(arc, &mut report);
     }
 
@@ -649,7 +649,7 @@ fn run_checks(file: &str, arc: &Archive, o: &Opts) -> Report {
     report
 }
 
-fn check_integrity(arc: &Archive) -> Result<(), Error> {
+fn check_integrity(arc: &Archive) -> Result<(), Box<dyn std::error::Error>> {
     let h = arc.header();
     let n = h.entry_count;
     for (valid, name) in [
@@ -660,10 +660,7 @@ fn check_integrity(arc: &Archive) -> Result<(), Error> {
         (arc.check_mimetypes()?, "mimetype references"),
     ] {
         if !valid {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid {name}"),
-            )));
+            return Err(format!("invalid {name}").into());
         }
     }
     for index in [h.main_page, h.layout_page] {
@@ -680,10 +677,10 @@ fn check_integrity(arc: &Archive) -> Result<(), Error> {
         match entry.dirent() {
             Dirent::Article(article) => {
                 if article.cluster >= h.cluster_count {
-                    return Err(Error::BadClusterIndex(article.cluster, h.cluster_count));
+                    return Err(Error::BadClusterIndex(article.cluster, h.cluster_count).into());
                 }
                 if arc.mime_list().get(article.mimetype).is_none() {
-                    return Err(Error::BadMimeIndex(article.mimetype));
+                    return Err(Error::BadMimeIndex(article.mimetype).into());
                 }
                 references
                     .entry(article.cluster)
@@ -692,14 +689,14 @@ fn check_integrity(arc: &Archive) -> Result<(), Error> {
             }
             Dirent::Redirect(redirect) => {
                 if redirect.redirect_index >= n {
-                    return Err(Error::BadUrlIndex(redirect.redirect_index, n));
+                    return Err(Error::BadUrlIndex(redirect.redirect_index, n).into());
                 }
                 redirects[i as usize] = Some(redirect.redirect_index);
             }
         }
     }
     if walk_redirects(&redirects).contains(&Walk::Loops) {
-        return Err(Error::RedirectLoop);
+        return Err(Error::RedirectLoop.into());
     }
     // Every cluster, including unreferenced ones, is validated. References
     // are checked in the same pass to decode compressed clusters only once.
@@ -714,14 +711,11 @@ fn check_integrity(arc: &Archive) -> Result<(), Error> {
         })
         .min_by_key(|(c, _)| *c);
     if let Some((_, e)) = first_err {
-        return Err(e);
+        return Err(e.into());
     }
     // MD5 trailer
     if h.has_checksum() && !arc.check()? {
-        return Err(Error::ChecksumMismatch {
-            expected: "stored".into(),
-            computed: "computed".into(),
-        });
+        return Err("checksum mismatch".into());
     }
     Ok(())
 }
@@ -769,14 +763,99 @@ fn walk_redirects(redirects: &[Option<u32>]) -> Vec<Walk> {
 }
 
 const REQUIRED_METADATA: &[&str] = &[
+    "Name",
     "Title",
-    "Description",
     "Language",
     "Creator",
     "Publisher",
     "Date",
-    "Name",
+    "Description",
+    "Illustration_48x48@1",
 ];
+
+/// What zim-tools 3.8.0 requires of the value of one metadata key. Lengths
+/// count user-perceived characters.
+struct MetadataRule {
+    key: &'static str,
+    min: usize,
+    max: usize,
+    format: Option<Format>,
+}
+
+/// A regular expression, reported verbatim, and its implementation.
+type Format = (&'static str, fn(&[u8]) -> bool);
+
+const fn rule(key: &'static str, min: usize, max: usize) -> MetadataRule {
+    MetadataRule {
+        key,
+        min,
+        max,
+        format: None,
+    }
+}
+
+const ANY: usize = usize::MAX;
+
+/// Every key with a rule, in path order. Keys left out may hold anything.
+const METADATA_RULES: &[MetadataRule] = &[
+    MetadataRule {
+        format: Some((COUNTER_REGEX_SRC, |value| {
+            std::str::from_utf8(value).is_ok_and(counter_matches)
+        })),
+        ..rule("Counter", 0, ANY)
+    },
+    rule("Creator", 1, ANY),
+    MetadataRule {
+        format: Some((r"^\d\d\d\d-\d\d-\d\d$", is_date)),
+        ..rule("Date", 10, 10)
+    },
+    rule("Description", 1, 80),
+    rule("Flavour", 0, ANY),
+    MetadataRule {
+        format: Some((r"^\x89PNG\x0d\x0a\x1a\x0a", |value| {
+            value.starts_with(b"\x89PNG\r\n\x1a\n")
+        })),
+        ..rule("Illustration_48x48@1", 0, ANY)
+    },
+    MetadataRule {
+        format: Some((r"^\w{3}(,\w{3})*$", is_language_list)),
+        ..rule("Language", 3, ANY)
+    },
+    rule("License", 0, ANY),
+    rule("LongDescription", 0, 4000),
+    rule("Name", 1, ANY),
+    rule("Publisher", 1, ANY),
+    rule("Relation", 0, ANY),
+    rule("Scraper", 0, ANY),
+    rule("Source", 0, ANY),
+    rule("Tags", 0, ANY),
+    rule("Title", 1, 30),
+];
+
+fn is_date(value: &[u8]) -> bool {
+    value.len() == 10
+        && value.iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+fn is_language_list(value: &[u8]) -> bool {
+    value
+        .split(|b| *b == b',')
+        .all(|code| code.len() == 3 && code.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_'))
+}
+
+/// The number of user-perceived characters (extended grapheme clusters);
+/// each malformed UTF-8 sequence counts as one.
+fn character_count(value: &[u8]) -> usize {
+    value
+        .utf8_chunks()
+        .map(|chunk| {
+            chunk.valid().graphemes(true).count() + usize::from(!chunk.invalid().is_empty())
+        })
+        .sum()
+}
 
 /// The shape zim-tools 3.8.0 requires of `M/Counter`. Reported verbatim in
 /// the error message, so it is kept as the literal regex source rather than
@@ -830,54 +909,115 @@ fn counter_matches(s: &str) -> bool {
     true
 }
 
+/// The value and MIME type of a metadata key, `None` when it does not exist.
+fn read_metadata(arc: &Archive, key: &str) -> Result<Option<(Vec<u8>, String)>, Error> {
+    let entry = match arc.entry_by_ns_path(NS_METADATA, key) {
+        Ok(entry) => entry,
+        Err(Error::EntryNotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let item = entry.get_item(true)?;
+    Ok(Some((item.bytes()?, item.mimetype().to_string())))
+}
+
 fn check_metadata(arc: &Archive, report: &mut Report) {
-    let keys: HashSet<String> = arc.get_metadata_keys().into_iter().collect();
-    for k in REQUIRED_METADATA {
-        if !keys.contains(*k) {
-            let msg = format!("Missing mandatory metadata: {k}");
-            report.add_error(Check::Metadata, msg.clone(), msg, JsonExtra::Metadata);
+    let mut errors = Vec::new();
+    for key in REQUIRED_METADATA {
+        if matches!(
+            arc.entry_by_ns_path(NS_METADATA, key),
+            Err(Error::EntryNotFound)
+        ) {
+            errors.push(format!("Missing mandatory metadata: {key}"));
         }
     }
-    if let Ok(counter) = arc.metadata_str("Counter") {
-        if !counter_matches(&counter) {
-            let msg = format!("Counter doesn't match regex: {COUNTER_REGEX_SRC}");
-            report.add_error(
-                Check::Metadata,
-                format!("Metadata: {msg}"),
-                msg,
-                JsonExtra::Metadata,
-            );
+    let mut description_len = None;
+    let mut long_description_len = None;
+    for rule in METADATA_RULES {
+        let key = rule.key;
+        let (value, mime) = match read_metadata(arc, key) {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(error) => {
+                errors.push(format!("{key} cannot be read: {error}"));
+                continue;
+            }
+        };
+        match key {
+            "Description" => description_len = Some(value.len()),
+            "LongDescription" => long_description_len = Some(value.len()),
+            _ => {}
         }
+        if rule.min > 0 || rule.max < ANY {
+            let length = character_count(&value);
+            if length < rule.min {
+                errors.push(format!(
+                    "{key} must contain at least {} characters",
+                    rule.min
+                ));
+            }
+            if length > rule.max {
+                errors.push(format!(
+                    "{key} must contain at most {} characters",
+                    rule.max
+                ));
+            }
+        }
+        if let Some((pattern, matches)) = rule.format {
+            if !matches(&value) {
+                errors.push(format!("{key} doesn't match regex: {pattern}"));
+            }
+        }
+        let allowed: &[&str] = if key.starts_with("Illustration_") {
+            &["image/png"]
+        } else {
+            &["text/plain", "text/plain;charset=utf-8"]
+        };
+        if !allowed.iter().any(|a| a.eq_ignore_ascii_case(&mime)) {
+            errors.push(format!("{key} has wrong MIME type: {mime}"));
+        }
+    }
+    // Upstream compares the two only when nothing else is wrong.
+    if let (true, Some(short), Some(long)) =
+        (errors.is_empty(), description_len, long_description_len)
+    {
+        if (1..short).contains(&long) {
+            errors.push("LongDescription shouldn't be shorter than Description".to_string());
+        }
+    }
+    for message in errors {
+        report.add_error(Check::Metadata, message, JsonExtra::Metadata);
     }
 }
 
 fn check_favicon(arc: &Archive, report: &mut Report) {
-    if arc.entry_by_ns_path(b'M', "Illustration_48x48@1").is_err() {
-        // legacy favicon paths
-        if arc.entry_by_ns_path(b'-', "favicon").is_err() {
-            report.add_plain_error(Check::Favicon, "Favicon not found.");
-        }
+    if namespaces::favicon(arc).is_none() {
+        report.add_error(
+            Check::Favicon,
+            "Favicon is missing".to_string(),
+            JsonExtra::Plain,
+        );
     }
 }
 
 fn check_main_page(arc: &Archive, report: &mut Report) {
-    if !arc.has_main_entry() {
-        report.add_plain_error(Check::MainPage, "Main page not found.");
-        return;
-    }
-    let main = match arc.main_entry() {
-        Ok(m) => m,
-        Err(e) => {
-            report.add_plain_error(Check::MainPage, format!("Main page entry unreadable: {e}"));
-            return;
+    let index = arc.header().main_page;
+    let mut message = format!("Main Page Index stored in Archive Header: {index}");
+    if arc.has_main_entry() {
+        match arc.main_entry().and_then(|main| main.get_item(true)) {
+            Ok(_) => return,
+            Err(error) => message.push_str(&format!(" ({error})")),
         }
-    };
-    if let Err(e) = main.get_item(true) {
-        report.add_plain_error(
-            Check::MainPage,
-            format!("Main page resolves to no item: {e}"),
-        );
     }
+    report.add_error(Check::MainPage, message, JsonExtra::MainPage { index });
+}
+
+/// The per-blob checks a scan has to do.
+#[derive(Clone, Copy)]
+struct Wanted {
+    empty: bool,
+    redundant: bool,
+    internal: bool,
+    external: bool,
 }
 
 /// A single article's findings from the combined content scan.
@@ -887,14 +1027,17 @@ struct PerEntryFinding {
     path: String,
     is_empty: bool,
     read_error: Option<String>,
-    md5: Option<[u8; 16]>,
-    /// `(raw link exactly as written in the HTML, normalized target)` for
-    /// every in-archive link whose target is missing.
+    /// Size and digest of the payload, for the redundancy check.
+    payload: Option<(usize, [u8; 16])>,
+    /// Number of links without a target. There is no flag of its own for
+    /// these: they are counted along with the internal links.
+    empty_links: usize,
+    /// `(link, normalized target)`, character references decoded, for every in-archive link whose target is missing.
     dangling: Vec<(String, String)>,
     /// `(link, reason)` for links that are invalid inside a ZIM whether or
     /// not the target resolves.
     invalid: Vec<(String, &'static str)>,
-    /// Absolute `http(s)` `src=` URLs (external dependencies).
+    /// `src=` URLs that leave the archive (external dependencies).
     external: Vec<String>,
 }
 
@@ -905,18 +1048,13 @@ struct PerEntryFinding {
 /// shared cache), then iterates its blobs. Per-cluster results are returned
 /// to the caller, which sorts them into URL-pointer order so the emitted
 /// report is deterministic and matches upstream's article ordering.
-fn scan_content(
-    arc: &Archive,
-    do_empty: bool,
-    do_redundant: bool,
-    do_internal: bool,
-    do_external: bool,
-) -> Vec<PerEntryFinding> {
+fn scan_content(arc: &Archive, wanted: Wanted) -> Vec<PerEntryFinding> {
     // (cluster_index, blob_index, dirent metadata, url-pointer index)
     struct BlobRef {
         url_index: u32,
         path: String,
         is_html: bool,
+        may_be_empty: bool,
         blob: u32,
     }
     let mime_list = arc.mime_list();
@@ -953,11 +1091,15 @@ fn scan_content(
             });
             continue;
         };
-        let is_html = mime.starts_with("text/html");
+        let is_html = html::is_html_mime(mime);
+        // Old archives keep scripts and other support files in `-`, where
+        // upstream accepts empty ones.
+        let may_be_empty = !matches!(e.namespace(), b'A' | b'C' | b'I');
         by_cluster.entry(a.cluster).or_default().push(BlobRef {
             url_index: e.index(),
             path: namespaces::entry_path(arc, &e),
             is_html,
+            may_be_empty,
             blob: a.blob,
         });
     }
@@ -1008,35 +1150,26 @@ fn scan_content(
                         continue;
                     }
                 };
-                if do_empty && bytes.is_empty() {
-                    f.is_empty = true;
+                f.is_empty = wanted.empty && bytes.is_empty() && !b.may_be_empty;
+                if wanted.redundant && !bytes.is_empty() {
+                    f.payload = Some((bytes.len(), md5::compute(bytes).0));
                 }
-                if do_redundant && !bytes.is_empty() {
-                    let mut h = md5::Context::new();
-                    h.consume(bytes);
-                    f.md5 = Some(h.finalize().0);
-                }
-                if (do_internal || do_external) && b.is_html {
+                if (wanted.internal || wanted.external) && b.is_html {
                     // Links are ASCII-delimited, so a page in another encoding
                     // is still worth scanning.
                     let text = String::from_utf8_lossy(bytes);
                     for (kind, link) in extract_link_targets(&text) {
-                        let link = link.trim_ascii();
-                        if !looks_like_url(link) {
+                        let decoded = html::decode_entities(link);
+                        let link = normalize_url_whitespace(&decoded);
+                        if link.is_empty() {
+                            f.empty_links += usize::from(wanted.internal);
                             continue;
                         }
-                        // A browser strips the space around a URL, too.
-                        let decoded = html::decode_entities(link);
-                        let target = decoded.trim_ascii();
-                        if do_external
-                            && kind == "src"
-                            && (target.starts_with("http://") || target.starts_with("https://"))
-                            && !b.path.starts_with('_')
-                        {
+                        if wanted.external && kind == "src" && is_external(&link) {
                             f.external.push(link.to_string());
                         }
-                        if do_internal {
-                            classify_internal_link(arc, &b.path, link, target, &mut f);
+                        if wanted.internal {
+                            classify_internal_link(arc, &b.path, &link, &mut f);
                         }
                     }
                 }
@@ -1056,44 +1189,44 @@ fn scan_content(
     findings
 }
 
-/// Classify one `href`/`src` value from article `base` as an invalid link,
-/// a dangling in-archive link, or fine. `base` is a qualified path, `link`
-/// the value as written, and `target` what it decodes to.
-fn classify_internal_link(
-    arc: &Archive,
-    base: &str,
-    link: &str,
-    target: &str,
-    f: &mut PerEntryFinding,
-) {
+/// Drop what a browser ignores in a URL: surrounding white space, and line
+/// breaks and tabs anywhere.
+fn normalize_url_whitespace(url: &str) -> Cow<'_, str> {
+    let url = url.trim_ascii();
+    if url.contains(['\t', '\n', '\r']) {
+        Cow::Owned(url.replace(['\t', '\n', '\r'], ""))
+    } else {
+        Cow::Borrowed(url)
+    }
+}
+
+/// Whether a resource at `url` has to be fetched from outside the archive.
+fn is_external(url: &str) -> bool {
+    let is_data = url
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"));
+    url.starts_with("//") || (has_scheme(url) && !is_data)
+}
+
+/// Classify one non-empty link from article `base`, a qualified path, as an
+/// invalid link, a dangling in-archive link, or fine.
+fn classify_internal_link(arc: &Archive, base: &str, link: &str, f: &mut PerEntryFinding) {
     // Protocol-relative (`//host/x`) and scheme'd (`mailto:`, `data:`, …)
-    // links leave the archive; a bare `#frag` stays on the current page.
-    if target.starts_with("//") || target.starts_with('#') || has_scheme(target) {
+    // links leave the archive; a bare `#frag` or `?query` stays on the page.
+    if link.starts_with("//") || link.starts_with(['#', '?']) || has_scheme(link) {
         return;
     }
-    // A mistyped external URL such as `[https://…` is not an archive path.
-    // `://` in a query says nothing about the target.
-    let path = target.split(['?', '#']).next().unwrap_or(target);
-    if path.contains("://") {
-        return;
-    }
-    if target.starts_with('/') {
+    if link.starts_with('/') {
         // Reported regardless of whether the target resolves.
         f.invalid.push((link.to_string(), "an absolute path link"));
         return;
     }
-    let normalized = normalize_link_target(target);
-    let stripped = normalized.strip_prefix("./").unwrap_or(normalized);
-    if stripped.is_empty() {
-        return;
-    }
-    let Some(resolved) = resolve_relative(base, &percent_decode(stripped)) else {
+    let path = percent_decode(normalize_link_target(link));
+    let Some(resolved) = resolve_relative(base, &path) else {
         f.invalid.push((link.to_string(), "out of bounds"));
         return;
     };
-    // Resolves `resolved` as `C/<path>`, or by its namespace prefix on
-    // legacy archives.
-    if arc.get_entry_by_path(&resolved).is_err() {
+    if namespaces::find_content(arc, &resolved).is_err() {
         f.dangling.push((link.to_string(), resolved));
     }
 }
@@ -1114,21 +1247,17 @@ fn normalize_link_target(target: &str) -> &str {
     }
 }
 
-/// Emit the per-article findings of the content phase (empty / internal URL /
-/// external URL) in URL-pointer order, interleaved the way 3.8.0 prints them.
-fn emit_per_entry_findings(
-    findings: &[PerEntryFinding],
-    report: &mut Report,
-    do_empty: bool,
-    do_internal: bool,
-    do_external: bool,
-) {
+/// Emit the per-article findings of the content phase in URL-pointer order,
+/// interleaved the way 3.8.0 prints them. `quick` keeps only the first
+/// dangling target and the first external link of each article.
+fn emit_per_entry_findings(findings: &[PerEntryFinding], report: &mut Report, quick: bool) {
+    let limit = if quick { 1 } else { usize::MAX };
     for f in findings {
+        let path = &f.path;
         if let Some(error) = &f.read_error {
             let check = [
                 Check::Integrity,
                 Check::Empty,
-                Check::UrlEmpty,
                 Check::Redundant,
                 Check::UrlInternal,
                 Check::UrlExternal,
@@ -1136,119 +1265,96 @@ fn emit_per_entry_findings(
             .into_iter()
             .find(|check| report.checks.contains(check))
             .expect("content check selected");
-            report.add_plain_error(check, format!("Cannot read article {}: {error}", f.path));
+            let message = format!("Cannot read article {path}: {error}");
+            report.add_error(check, message, JsonExtra::Plain);
             continue;
         }
-        if do_empty && f.is_empty {
-            let msg = format!("Entry {} is empty", f.path);
+        if f.is_empty {
             report.add_error(
                 Check::Empty,
-                format!("Empty Article: {msg}"),
-                msg,
-                JsonExtra::Empty {
-                    path: f.path.clone(),
+                format!("Entry {path} is empty"),
+                JsonExtra::Empty { path: path.clone() },
+            );
+        }
+        for (link, reason) in &f.invalid {
+            report.add_error(
+                Check::UrlInternal,
+                format!("{link} is {reason}. Article: {path}"),
+                JsonExtra::UrlInternalInvalid {
+                    article: path.clone(),
+                    link: link.clone(),
                 },
             );
         }
-        if do_internal {
-            for (link, reason) in &f.invalid {
-                let msg = format!("{link} is {reason}. Article: {}", f.path);
-                report.add_error(
-                    Check::UrlInternal,
-                    format!("Internal URL: {msg}"),
-                    msg,
-                    JsonExtra::UrlInternalInvalid {
-                        article: f.path.clone(),
-                        link: link.clone(),
-                    },
-                );
-            }
-            // Group by normalized target — upstream prints one block per
-            // distinct resolved path, listing every raw link that produced
-            // it in document order, with the blocks in ascending target
-            // order.
-            let mut order: Vec<&str> = Vec::new();
-            let mut groups: HashMap<&str, Vec<&str>> = HashMap::new();
-            for (raw, resolved) in &f.dangling {
-                let e = groups.entry(resolved.as_str()).or_default();
-                if e.is_empty() {
-                    order.push(resolved.as_str());
-                }
-                e.push(raw.as_str());
-            }
-            order.sort_unstable();
-            for resolved in order {
-                let raws = &groups[resolved];
-                let mut body = String::new();
-                for raw in raws {
-                    body.push_str(&format!("  - '{raw}' (resolves to '{resolved}')\n"));
-                }
-                let msg = format!("Dangling link(s) in article '{}':\n{body}", f.path);
-                report.add_error(
-                    Check::UrlInternal,
-                    format!("Internal URL: Dangling link(s) in article '{}':", f.path),
-                    msg,
-                    JsonExtra::UrlInternal {
-                        article: f.path.clone(),
-                        links: raws.iter().map(|s| s.to_string()).collect(),
-                        normalized_link: resolved.to_string(),
-                    },
-                );
-                for raw in raws {
-                    report.add_error_body(
-                        Check::UrlInternal,
-                        format!("  - '{raw}' (resolves to '{resolved}')"),
-                    );
-                }
-                report.add_blank();
-            }
+        if f.empty_links > 0 {
+            report.add_warning(
+                Check::UrlEmpty,
+                format!("Found {} empty links in article: {path}", f.empty_links),
+                JsonExtra::EmptyLinks {
+                    article: path.clone(),
+                    count: f.empty_links,
+                },
+            );
         }
-        if do_external {
-            for url in &f.external {
-                let msg = format!("{url} is an external dependence in article {}", f.path);
-                report.add_error(
-                    Check::UrlExternal,
-                    format!("External URL: {msg}"),
-                    msg,
-                    JsonExtra::UrlExternal {
-                        article: f.path.clone(),
-                        url: url.clone(),
-                    },
-                );
+        // One block per distinct target, in ascending order, listing every
+        // link that leads to it in document order.
+        let mut groups: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (link, target) in &f.dangling {
+            groups.entry(target).or_default().push(link);
+        }
+        for (target, links) in groups.into_iter().take(limit) {
+            let mut message = format!("Dangling link(s) in article '{path}':\n");
+            for link in &links {
+                message.push_str(&format!("  - '{link}' (resolves to '{target}')\n"));
             }
+            report.add_error(
+                Check::UrlInternal,
+                message,
+                JsonExtra::UrlInternal {
+                    article: path.clone(),
+                    links: links.iter().map(|link| link.to_string()).collect(),
+                    normalized_link: target.to_string(),
+                },
+            );
+        }
+        for url in f.external.iter().take(limit) {
+            report.add_error(
+                Check::UrlExternal,
+                format!("{url} is an external dependence in article {path}"),
+                JsonExtra::UrlExternal {
+                    article: path.clone(),
+                    url: url.clone(),
+                },
+            );
         }
     }
 }
 
-/// Emit `[WARNING] Redundant Data: a and b` for every pair of articles that
-/// share a payload MD5.
+/// Report every article whose payload repeats that of an earlier one, paired
+/// with the first article that has it.
 fn emit_redundant(findings: &[PerEntryFinding], report: &mut Report) {
-    let mut groups: Vec<(Vec<String>, [u8; 16])> = Vec::new();
-    let mut by_hash: HashMap<[u8; 16], usize> = HashMap::new();
+    let mut groups: Vec<(usize, Vec<&str>)> = Vec::new();
+    let mut by_payload: HashMap<(usize, [u8; 16]), usize> = HashMap::new();
     for f in findings {
-        let Some(d) = f.md5 else { continue };
-        if let Some(&idx) = by_hash.get(&d) {
-            groups[idx].0.push(f.path.clone());
-        } else {
-            by_hash.insert(d, groups.len());
-            groups.push((vec![f.path.clone()], d));
-        }
+        let Some(payload) = f.payload else { continue };
+        let group = *by_payload.entry(payload).or_insert_with(|| {
+            groups.push((payload.0, Vec::new()));
+            groups.len() - 1
+        });
+        groups[group].1.push(&f.path);
     }
-    for (paths, _) in &groups {
-        if paths.len() < 2 {
-            continue;
-        }
-        for w in paths.windows(2) {
-            report.add_warn(format!("Redundant Data: {} and {}", w[0], w[1]));
-            report.entries.push(JsonLog {
-                check: Check::Redundant,
-                level: "WARNING",
-                message: format!("{} and {}", w[0], w[1]),
-                extra: JsonExtra::Redundant {
-                    path1: w[0].clone(),
-                    path2: w[1].clone(),
+    // Upstream reports small payloads first.
+    groups.sort_by_key(|(size, _)| *size);
+    for (_, paths) in &groups {
+        for path in &paths[1..] {
+            report.add_warning(
+                Check::Redundant,
+                format!("{} and {path}", paths[0]),
+                JsonExtra::Redundant {
+                    path1: paths[0].to_string(),
+                    path2: path.to_string(),
                 },
-            });
+            );
         }
     }
 }
@@ -1267,9 +1373,10 @@ fn check_redirect_loops(arc: &Archive, report: &mut Report) {
             Err(error) => {
                 let record = arc.directory_record(index as u32);
                 if !matches!(record, Ok(DirectoryRecord::Retired { .. })) {
-                    report.add_plain_error(
+                    report.add_error(
                         Check::Redirect,
                         format!("Cannot read directory entry {index}: {error}"),
+                        JsonExtra::Plain,
                     );
                 }
                 None
@@ -1280,9 +1387,9 @@ fn check_redirect_loops(arc: &Archive, report: &mut Report) {
     for (index, (target, state)) in redirects.iter().zip(states).enumerate() {
         let Some(target) = target else { continue };
         let problem = if *target >= n {
-            format!("Redirect to missing entry {target} at")
+            format!("Redirect to missing entry {target}")
         } else if state == Walk::Loops {
-            "Redirect loop at".to_string()
+            "Redirect loop exists".to_string()
         } else {
             continue;
         };
@@ -1290,34 +1397,12 @@ fn check_redirect_loops(arc: &Archive, report: &mut Report) {
             .entry_by_url_index(index as u32)
             .map(|entry| namespaces::entry_path(arc, &entry))
             .unwrap_or_else(|_| format!("directory entry {index}"));
-        let msg = format!("{problem}: {path}");
         report.add_error(
             Check::Redirect,
-            msg.clone(),
-            msg,
+            format!("{problem} from entry {path}\n"),
             JsonExtra::Redirect { entry_path: path },
         );
     }
-}
-
-/// True if the candidate string looks like a sane URL/path.
-///
-/// Now that extraction is tag-aware this only has to reject values that
-/// cannot be a link at all — tag delimiters and control whitespace that no
-/// sane URL contains, plus absurd lengths. Quotes are fine: `./Bob's` is an
-/// ordinary article link.
-///
-/// It deliberately does *not* restrict the first character. A whitelist of
-/// leading bytes threw away every percent-encoded link — `href="%D0%90…"` is
-/// how MediaWiki writes non-Latin article titles, so on any non-Latin-script
-/// archive that silently skipped most of the article graph, and `-U` under-
-/// reported dangling links compared to upstream.
-fn looks_like_url(s: &str) -> bool {
-    if s.is_empty() || s.len() > 2048 {
-        return false;
-    }
-    !s.bytes()
-        .any(|b| matches!(b, b'<' | b'>' | b'\n' | b'\r' | b'\t'))
 }
 
 /// True when the URL begins with a `scheme:` prefix (RFC 3986 ALPHA *( ALPHA
@@ -1452,29 +1537,34 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Resolve `target` against the article path `base`; `None` when it leads
-/// above the archive root. A trailing slash is significant: `dir/` and `dir`
-/// are different entries.
+/// Resolve `target`, a relative reference, against the article path `base`;
+/// `None` when it leads above the archive root. Empty segments and a trailing
+/// slash are significant: `dir//x`, `dir/` and `dir` are different entries,
+/// and `.` or `..` at the end stands for a directory.
 fn resolve_relative(base: &str, target: &str) -> Option<String> {
-    if target.starts_with('/') {
-        return Some(target.trim_start_matches('/').to_string());
-    }
     let mut parts: Vec<&str> = base.split('/').collect();
     parts.pop(); // drop file
-    for seg in target.split('/') {
-        match seg {
-            "" | "." => {}
+    let mut segments = target.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        match segment {
+            "." => {}
             ".." => {
                 parts.pop()?;
             }
-            other => parts.push(other),
+            name => {
+                parts.push(name);
+                continue;
+            }
+        }
+        if segments.peek().is_none() {
+            parts.push("");
         }
     }
-    let mut resolved = parts.join("/");
-    if target.ends_with('/') && !resolved.is_empty() {
-        resolved.push('/');
-    }
-    Some(resolved)
+    Some(parts.join("/"))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn format_uuid(u: &[u8; 16]) -> String {

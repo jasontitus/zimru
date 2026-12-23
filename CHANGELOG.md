@@ -43,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `github-actions`.
 
 ### Added
+- `zimcheck -Q`/`--quick` reports at most one dangling target and one external
+  link per entry.
 - `archive`: `Archive::from_positioned` reads any `PositionedInput`, such as an
   application's view of a split archive; the top binary-search pages stay
   cached once a lookup has read them; `Cluster` shares its payload as
@@ -92,6 +94,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tests/benchmark_harnesses.rs` fault-injects stub upstream tools.
 
 ### Changed
+- `zimcheck`, `zimdump` and `zimsplit` now follow zim-tools 3.8.0, compared
+  black-box with the official binaries. [Remaining differences](docs/zim-tools-3.8.0.md)
+  - `zimcheck -M` checks lengths, formats and MIME types of metadata values and
+    requires `Illustration_48x48@1`, so archives that used to pass may fail.
+  - `zimcheck -F` accepts `favicon.png` and the `I` namespace.
+  - `zimcheck -U` resolves `.`, `..` and empty path segments like upstream, sees
+    through one old namespace prefix (`../A/foo`), finds legacy content without
+    its prefix, no longer skips long links or links holding `<`, `>` or `://`,
+    warns about empty links, and shows links with character references decoded.
+    `-X` reports every scheme but `data:`, `//host` links, and entries whose path
+    starts with `_`.
+  - `zimcheck -0` accepts empty support files (`-/…`) of legacy archives.
+  - Messages and JSON entries of `-C`, `-F`, `-L`, `-M`, `-P` and `-R` match, and
+    duplicates are paired with the first copy.
+  - `zimdump list` with `--idx` or `--url` always prints details; `info` always
+    prints a favicon line; `--ns=A` means content on modern archives in every
+    subcommand; a missing entry prints `Entry not found` and exits with 255
+    instead of 2, `show` without a selector with 2 instead of 1. `--idx` and the
+    listed numbers count archive-wide on every archive, also with `--ns`.
+  - `zimdump dump` points redirects at the end of the chain by the shortest path
+    and writes a symbolic link, not an HTML stub, when the target is not a page:
+    an HTML file in place of an image broke the pages that use it.
+  - `zimsplit --prefix` is used as given; `.zim` is no longer added.
 - `cffi` (breaking): the constants in `zimru.h` now start with `ZIMRU_`, such as
   `ZIMRU_MAGIC`, `ZIMRU_NO_MAIN_PAGE` and `ZIMRU_NS_METADATA`, so they no longer
   clash with macros of other headers. C and C++ callers must rename them; the
@@ -114,7 +139,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the split is planned (and rejected) before any output is created.
   `--force` only permits an indivisible region larger than `--size`; it
   never byte-splits a cluster or overwrites an existing file. Only
-  `aa`..`zz` (676) parts are emitted; the prefix gains `.zim` if missing.
+  `aa`..`zz` (676) parts are emitted.
   The suffix unit tests were replaced by CLI regressions
   (`tests/archive_cli_preservation.rs`); `zimsplit` no longer builds a
   test harness.
@@ -175,6 +200,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the metadata count is O(log n).
 
 ### Fixed
+- `reader`: redirect chains of more than 16 hops are followed, up to 1024.
+- `zimdump dump`: one redirect to a missing entry no longer stops the export.
+- `zimwriterfs`: `.vtt` subtitles are stored as `text/vtt`, not `text/plain`.
+- `zimrecreate`: a title with a line break or another control character, which
+  the official `zimwriterfs` writes, no longer makes it refuse the archive.
 - `reader`: namespace ranges and counts include entries in namespace byte
   `0xFF`.
 - C ABI: an I/O error while listing metadata keys is no longer remembered as

@@ -13,8 +13,8 @@
 //! zimdump --help | --version
 //! ```
 //!
-//! Exit codes: 0 = ok, 1 = `show` without `--idx`/`--url`, 2 = any other
-//! error (including no match), 255 = `show` on a redirect.
+//! Exit codes: 0 = ok, 255 = no such entry, or `show` on a redirect (as
+//! upstream), 2 = any other error.
 //!
 //! `analyze` is a zimru-only subcommand that has no upstream counterpart
 //! (see issue #5). It prints either a per-cluster table (default) or a
@@ -30,6 +30,8 @@ use zimru::{Archive, Dirent, Entry, Error, NS_CONTENT_NEW};
 
 #[path = "_args.rs"]
 mod args;
+#[path = "_html.rs"]
+mod html;
 #[path = "_namespaces.rs"]
 mod namespaces;
 
@@ -66,6 +68,10 @@ fn main() -> ExitCode {
     };
     match res {
         Ok(code) => code,
+        Err(Error::EntryNotFound) => {
+            eprintln!("Entry not found");
+            ExitCode::from(255)
+        }
         Err(e) => {
             eprintln!("zimdump: {e}");
             ExitCode::from(2)
@@ -191,13 +197,12 @@ fn cmd_info(args: &[String]) -> Result<ExitCode, Error> {
     // Main page url (the actual content target, follows the redirect)
     if arc.has_main_entry() {
         let main = arc.main_entry()?;
-        let resolved = follow_redirect(&main)?;
+        let resolved = main.resolve()?;
         println!("main page: {}", namespaces::entry_path(&arc, &resolved));
     }
-    // Favicon: check if M/Illustration_48x48@1 exists
-    if arc.entry_by_ns_path(b'M', "Illustration_48x48@1").is_ok() {
-        println!("favicon: Illustration_48x48@1");
-    }
+    let favicon = namespaces::favicon(&arc).and_then(|icon| icon.resolve().ok());
+    let favicon = favicon.map_or("-".into(), |icon| namespaces::entry_path(&arc, &icon));
+    println!("favicon: {favicon}");
     // Upstream zimdump info ends with a trailing blank line.
     println!();
     Ok(ExitCode::SUCCESS)
@@ -216,15 +221,18 @@ impl<'a> Scope<'a> {
     /// the default is every namespace, under qualified paths.
     fn new(archive: &'a Archive, requested: Option<u8>) -> Self {
         let namespace = match requested {
-            Some(ns) => Some(ns),
+            Some(ns) => Some(namespaces::effective_namespace(archive, ns)),
             None if namespaces::is_legacy(archive) => None,
             None => Some(NS_CONTENT_NEW),
         };
         Self { archive, namespace }
     }
 
-    /// URL-pointer range covered. A namespace is one contiguous run, so
-    /// `--idx` is an offset into this range.
+    fn contains(&self, entry: &Entry) -> bool {
+        self.namespace.is_none_or(|ns| ns == entry.namespace())
+    }
+
+    /// URL-pointer range covered. A namespace is one contiguous run.
     fn range(&self) -> Result<std::ops::Range<u32>, Error> {
         match self.namespace {
             Some(ns) => self.archive.namespace_range(ns),
@@ -238,41 +246,19 @@ impl<'a> Scope<'a> {
             None => Box::new(self.archive.iter_by_path()),
         }
     }
-
-    fn entry_at(&self, idx: u32) -> Result<Entry, Error> {
-        let range = self.range()?;
-        let global = range
-            .start
-            .checked_add(idx)
-            .filter(|global| range.contains(global))
-            .ok_or(Error::EntryNotFound)?;
-        self.archive.entry_by_url_index(global)
-    }
-
-    /// The `--idx` value of `entry`. An entry outside the scope (reached by
-    /// an `M/Title`-style URL) is numbered within its own namespace.
-    fn index_of(&self, entry: &Entry) -> Result<u32, Error> {
-        let range = self.range()?;
-        let start = if range.contains(&entry.index()) {
-            range.start
-        } else {
-            self.archive.namespace_range(entry.namespace())?.start
-        };
-        Ok(entry.index() - start)
-    }
 }
 
-fn follow_redirect(e: &Entry) -> Result<Entry, Error> {
-    let mut cur = e.clone();
-    let mut depth = 0;
-    while cur.is_redirect() {
-        depth += 1;
-        if depth > 16 {
-            return Err(Error::RedirectLoop);
-        }
-        cur = cur.get_redirect_entry()?;
+/// The entry `--idx` selects. Entries have one archive-wide numbering, which
+/// listings and redirect targets are shown with; `--ns` only narrows it.
+fn entry_at(archive: &Archive, namespace: Option<u8>, idx: u32) -> Result<Entry, Error> {
+    if idx >= archive.entry_count() {
+        return Err(Error::EntryNotFound);
     }
-    Ok(cur)
+    let entry = archive.entry_by_url_index(idx)?;
+    match namespace.map(|ns| namespaces::effective_namespace(archive, ns)) {
+        Some(namespace) if namespace != entry.namespace() => Err(Error::EntryNotFound),
+        _ => Ok(entry),
+    }
 }
 
 // ---------------- subcommand: list ----------------
@@ -282,41 +268,35 @@ fn cmd_list(args: &[String]) -> Result<ExitCode, Error> {
     let arc = open_archive(&opts)?;
     let scope = Scope::new(&arc, opts.ns);
 
+    // One selected entry is always shown in full.
     if let Some(idx) = opts.idx {
-        print_list_entry(&scope, &scope.entry_at(idx)?, opts.details, idx)?;
+        print_list_entry(&arc, &entry_at(&arc, opts.ns, idx)?, true)?;
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(url) = &opts.url {
         let e = namespaces::lookup(&arc, opts.ns, url)?;
-        print_list_entry(&scope, &e, opts.details, scope.index_of(&e)?)?;
+        print_list_entry(&arc, &e, true)?;
         return Ok(ExitCode::SUCCESS);
     }
-    for (idx, entry) in scope.entries().enumerate() {
-        print_list_entry(&scope, &entry?, opts.details, idx as u32)?;
+    for entry in scope.entries() {
+        print_list_entry(&arc, &entry?, opts.details)?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_list_entry(scope: &Scope, e: &Entry, details: bool, local_idx: u32) -> Result<(), Error> {
-    let path = namespaces::entry_path(scope.archive, e);
+fn print_list_entry(archive: &Archive, e: &Entry, details: bool) -> Result<(), Error> {
+    let path = namespaces::entry_path(archive, e);
     if !details {
         println!("{path}");
         return Ok(());
     }
     println!("path: {path}");
     println!("* title:          {}", e.title());
-    println!("* idx:            {}", local_idx);
+    println!("* idx:            {}", e.index());
     if e.is_redirect() {
         println!("* type:           redirect");
         if let Ok(target) = e.get_redirect_entry() {
-            // A target outside the scope has no `--idx` here; its archive-wide
-            // index cannot be mistaken for one.
-            let index = if scope.range()?.contains(&target.index()) {
-                scope.index_of(&target)?
-            } else {
-                target.index()
-            };
-            println!("* redirect index: {index}");
+            println!("* redirect index: {}", target.index());
         }
     } else if let Ok(item) = e.get_item(false) {
         println!("* type:           item");
@@ -334,12 +314,12 @@ fn cmd_show(args: &[String]) -> Result<ExitCode, Error> {
     let opts = parse_opts(args)?;
     let arc = open_archive(&opts)?;
     let entry = if let Some(idx) = opts.idx {
-        Scope::new(&arc, opts.ns).entry_at(idx)?
+        entry_at(&arc, opts.ns, idx)?
     } else if let Some(url) = &opts.url {
         namespaces::lookup(&arc, opts.ns, url)?
     } else {
         eprintln!("zimdump: --idx or --url required for `show`");
-        return Ok(ExitCode::from(1));
+        return Ok(ExitCode::from(2));
     };
     if entry.is_redirect() {
         // Upstream message: "Entry <path> is a redirect." — on *stderr*,
@@ -505,13 +485,44 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
     // articles keyed by (cluster, blob) and redirects with their
     // resolved target paths.
     let mut articles: Vec<(u32, u32, String)> = Vec::new();
-    let mut redirects: Vec<(String, String)> = Vec::new();
+    struct RedirectPlan {
+        rel: String,
+        target: String,
+        /// The target is an exported file other than a page. A stub page
+        /// cannot stand in for an image or a style sheet; a link can.
+        is_file: bool,
+    }
+    let mut broken_redirects: Vec<(String, Error)> = Vec::new();
+    let mut redirects: Vec<RedirectPlan> = Vec::new();
     for entry in scope.entries() {
         let e = entry?;
         match e.dirent() {
             Dirent::Article(a) => articles.push((a.cluster, a.blob, dump_path(&e))),
             Dirent::Redirect(_) => {
-                redirects.push((dump_path(&e), dump_path(&e.get_redirect_entry()?)));
+                let rel = dump_path(&e);
+                // Straight to the end of the chain, unless it is a circle.
+                let target = match e.resolve() {
+                    Err(Error::RedirectLoop) => e.get_redirect_entry(),
+                    end => end,
+                };
+                let target = match target {
+                    Ok(target) => target,
+                    Err(error) => {
+                        broken_redirects.push((rel, error));
+                        continue;
+                    }
+                };
+                // A target that is not exported gets no link: its name may
+                // well be that of another file, or of the link itself.
+                let is_file = scope.contains(&target)
+                    && target
+                        .get_item(false)
+                        .is_ok_and(|item| !html::is_html_mime(item.mimetype()));
+                redirects.push(RedirectPlan {
+                    rel,
+                    target: dump_path(&target),
+                    is_file,
+                });
             }
         }
     }
@@ -519,7 +530,7 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
     let paths = articles
         .iter()
         .map(|(_, _, r)| r.as_str())
-        .chain(redirects.iter().map(|(r, _)| r.as_str()));
+        .chain(redirects.iter().map(|r| r.rel.as_str()));
     let mut plan = plan_dump(paths, &dir, &exceptions_dir)?;
     let exiled_redirects = plan.exiled.split_off(articles.len());
     let exiled_articles = plan.exiled;
@@ -548,6 +559,9 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(format!("{}: {}", dest.display(), err));
     };
+    for (rel, error) in broken_redirects {
+        log_failure(Path::new(&rel), &io::Error::other(error));
+    }
     // Write an entry at its natural path, or — when `exiled` says its
     // path is occupied by a shallower entry — directly under
     // `_exceptions/`. A collision that slips through anyway (unusual
@@ -581,7 +595,7 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
     // Redirects can refer forward to another redirect. Record statically
     // known relocations before emitting any links, then record runtime
     // article fallbacks as they are written.
-    for ((rel, _), &exiled) in redirects.iter().zip(&exiled_redirects) {
+    for (RedirectPlan { rel, .. }, &exiled) in redirects.iter().zip(&exiled_redirects) {
         if exiled {
             fallback_paths
                 .lock()
@@ -632,28 +646,31 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
         }
     });
 
-    // Pass 3 — redirects retain their single-step semantics. Both symlinks
-    // and HTML links are relative to the actual destination of the stub,
-    // including the exception directory when a source path collides.
-    for ((rel, target_rel), exiled) in redirects.iter().zip(exiled_redirects) {
+    // Pass 3 — redirects. Both symlinks and HTML links are relative to the
+    // actual destination of the stub, including the exception directory when
+    // a source path collides.
+    for (redirect, exiled) in redirects.iter().zip(exiled_redirects) {
         let relocated_target = fallback_paths
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(target_rel)
+            .get(&redirect.target)
             .cloned();
-        let target_rel = relocated_target.as_deref().unwrap_or(target_rel);
-        write_with_fallback(rel, exiled, &|dest| {
-            let target = relative_target(dest, target_rel);
-            if opts.redirect {
-                root.symlink(dest, &target)
-            } else {
-                let url = escape_html(&redirect_url(&target));
-                let label = escape_html(&target);
-                let html = format!(
-                    "<html><head><meta http-equiv=\"refresh\" content=\"0; url={url}\"></head><body><a href=\"{url}\">{label}</a></body></html>"
-                );
-                root.write(dest, html.as_bytes())
+        let target = relocated_target.as_deref().unwrap_or(&redirect.target);
+        write_with_fallback(&redirect.rel, exiled, &|dest| {
+            let target = relative_target(dest, target);
+            if redirect.is_file || opts.redirect {
+                match root.symlink(dest, &target) {
+                    // Not every filesystem has links; settle for a stub then,
+                    // unless links were asked for.
+                    Err(error) if !opts.redirect && !is_collision(&error) => {}
+                    result => return result,
+                }
             }
+            let url = redirect_url(&target);
+            let html = format!(
+                "<!DOCTYPE html><html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\" /><meta http-equiv=\"refresh\" content=\"0;url={url}\" /></head><body></body></html>"
+            );
+            root.write(dest, html.as_bytes())
         });
     }
 
@@ -953,15 +970,28 @@ impl DumpRoot {
     }
 }
 
-/// Express a root-relative target from the directory containing `dest`.
+/// Express a root-relative target from the directory containing `dest`, by
+/// the shortest path.
 fn relative_target(dest: &std::path::Path, target: &str) -> String {
-    let depth = dest.components().count().saturating_sub(1);
-    let mut out = "../".repeat(depth);
-    if depth == 0 {
-        out.push_str("./");
+    let directory = dest.parent().unwrap_or(Path::new(""));
+    let mut target = target;
+    let mut levels = 0;
+    let mut sharing = true;
+    for component in directory.components() {
+        let shared = component
+            .as_os_str()
+            .to_str()
+            .and_then(|name| target.strip_prefix(name)?.strip_prefix('/'))
+            .filter(|rest| sharing && !rest.is_empty());
+        match shared {
+            Some(rest) => target = rest,
+            None => {
+                sharing = false;
+                levels += 1;
+            }
+        }
     }
-    out.push_str(target);
-    out
+    "../".repeat(levels) + target
 }
 
 /// Encode filesystem path bytes as a URL, not a query/fragment or scheme.
@@ -973,21 +1003,6 @@ fn redirect_url(path: &str) -> String {
         } else {
             use std::fmt::Write as _;
             write!(out, "%{byte:02X}").unwrap();
-        }
-    }
-    out
-}
-
-fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(c),
         }
     }
     out

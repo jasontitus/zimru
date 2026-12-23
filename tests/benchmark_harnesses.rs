@@ -276,7 +276,7 @@ fn parity_fails_on_exit_status_mismatch_with_identical_stdout() {
     assert!(!out.status.success());
     let text = stdout(&out);
     assert!(!text.contains("PASS"), "{text}");
-    assert!(text.contains("Summary: 0/12 cases pass"), "{text}");
+    assert!(text.contains("Summary: 0/13 cases pass"), "{text}");
 }
 
 #[test]
@@ -301,7 +301,7 @@ fn parity_fails_on_stderr_difference_and_passes_when_streams_agree() {
     }
     let out = sb.run("parity.sh", &["zim-cache/a.zim"]);
     assert!(out.status.success(), "{}", stdout(&out));
-    assert!(stdout(&out).contains("Summary: 12/12 cases pass"));
+    assert!(stdout(&out).contains("Summary: 13/13 cases pass"));
 }
 
 #[test]

@@ -21,7 +21,7 @@ default = ["writer", "cli"]
 # Readers using application-owned workers can omit the Rayon iterators.
 parallel = ["dep:rayon"]
 # Parallel checker/dumper and Unix command-line pipe behavior.
-cli = ["parallel", "dep:sigpipe"]
+cli = ["parallel", "dep:sigpipe", "dep:unicode-segmentation"]
 # Enable the ZIM file writer (`zimru::writer::Creator`) and the
 # `zimrecreate` / `zimwriterfs` binaries. With default features disabled
 # the crate is reader-only. miniz_oxide backs `zimwriterfs -x/--inflateHtml`.
@@ -94,6 +94,8 @@ thiserror = "2"
 # The optional writer uses a condition variable for its byte budget.
 parking_lot = { version = "0.12", optional = true }
 tempfile = { version = "3.27", optional = true }
+# `zimcheck` counts metadata lengths in user-perceived characters.
+unicode-segmentation = { version = "1.12", optional = true }
 # Pure-Rust gzip (miniz_oxide backend) for `zimwriterfs --inflateHtml`.
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"], optional = true }
 

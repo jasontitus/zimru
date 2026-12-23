@@ -1007,6 +1007,7 @@ fn mime_for_path(p: &Path) -> Option<&'static str> {
         ("md", "text/markdown"),
         ("csv", "text/csv"),
         ("tsv", "text/tab-separated-values"),
+        ("vtt", "text/vtt"),
         ("wasm", "application/wasm"),
     ];
     // Built once — this runs per input file, so rebuilding the map on

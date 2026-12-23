@@ -52,7 +52,7 @@ normalize_stdout() {
     '
 }
 passed=0; failed=0
-for label in zimdump-info zimdump-list zimdump-list-details zimdump-show-redirect zimcheck-checksum zimcheck-integrity zimcheck-metadata zimcheck-favicon zimcheck-mainpage zimcheck-redirect zimcheck-all zimcheck-all-json; do
+for label in zimdump-info zimdump-list zimdump-list-details zimdump-show-redirect zimcheck-checksum zimcheck-integrity zimcheck-metadata zimcheck-favicon zimcheck-mainpage zimcheck-redirect zimcheck-all zimcheck-all-json zimcheck-quick; do
     case "$label" in
         zimdump-info) args=(zimdump info "$ZIM");;
         zimdump-list) args=(zimdump list "$ZIM");;
@@ -66,6 +66,7 @@ for label in zimdump-info zimdump-list zimdump-list-details zimdump-show-redirec
         zimcheck-redirect) args=(zimcheck -L "$ZIM");;
         zimcheck-all) args=(zimcheck -A "$ZIM");;
         zimcheck-all-json) args=(zimcheck -A -J "$ZIM");;
+        zimcheck-quick) args=(zimcheck -A -Q "$ZIM");;
     esac
     up="$OUT_UP/$label"; us="$OUT_US/$label"
     up_rc=0; us_rc=0
