@@ -21,6 +21,10 @@ Links are read by the rules of HTML, so some findings differ:
 | `..//..` from `a/b` | the archive root | out of bounds |
 | pages typed `text/html;charset=…` or `text/html;raw=true` | checked | skipped |
 
+On `wikipedia_zh_chemistry_mini_2026-09` upstream also misses 120 of 310 dangling
+links, for a reason not visible from outside; their targets are in no namespace of
+the archive.
+
 Findings show a link with its character references decoded: search a page for
 `caf&eacute;` when the report says `café`.
 
@@ -49,6 +53,8 @@ Other differences:
   it is, one to a missing entry is reported in `dump_errors.log`, with exit
   code 2. Upstream stops. A redirect to something that is not exported, such as
   metadata, is always a stub unless `--redirect` is given.
+- Redirects to a file that `dump` had to move to `_exceptions/` lead there.
+  Upstream links to the original path, where there is no file.
 - Usage errors and unreadable files exit with 2. As upstream, a missing entry and
   `show` on a redirect exit with 255.
 - `analyze` is an extension.

@@ -115,7 +115,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     listed numbers count archive-wide on every archive, also with `--ns`.
   - `zimdump dump` points redirects at the end of the chain by the shortest path
     and writes a symbolic link, not an HTML stub, when the target is not a page:
-    an HTML file in place of an image broke the pages that use it.
+    an HTML file in place of an image broke the pages that use it. Stubs leave
+    `!`, `'`, `(`, `)` and `*` in the link unescaped.
   - `zimsplit --prefix` is used as given; `.zim` is no longer added.
 - `cffi` (breaking): the constants in `zimru.h` now start with `ZIMRU_`, such as
   `ZIMRU_MAGIC`, `ZIMRU_NO_MAIN_PAGE` and `ZIMRU_NS_METADATA`, so they no longer
