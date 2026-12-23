@@ -276,7 +276,7 @@ int main(int argc, char** argv) {
     //      return sensible values on this clean fixture.
     {
         std::uint32_t mei = zimru_archive_main_entry_index(a.get());
-        if (mei == 0xFFFFFFFFu) die("main_entry_index == NO_MAIN_PAGE on archive with main entry");
+        if (mei == ZIMRU_NO_MAIN_PAGE) die("main_entry_index == ZIMRU_NO_MAIN_PAGE on archive with main entry");
 
         zimru_error_t* err_ptr = nullptr;
         std::uint64_t coff = zimru_archive_cluster_offset(a.get(), 0, &err_ptr);

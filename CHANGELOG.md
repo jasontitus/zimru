@@ -54,11 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   large items of known size.
 - `cli` / `build`: `zimwriterfs`, `zimrecreate`, and `zimru` reject invalid
   numeric flags with exit code 2; `zimcheck -W` enforces its worker pool;
-  `zimwriterfs`/`zimrecreate` warn and build without indexes when
-  `xapianbuilder` cannot be found, even if its path was given explicitly, and
-  fail when a helper that was found cannot start, exits non-zero, stops reading
-  or produces no index; `build.rs` falls back to
-  `OUT_DIR` for the generated header when the source tree is read-only.
+  `zimwriterfs`/`zimrecreate` fail when `--xapianbuilder-path` or
+  `$XAPIANBUILDER` names no file, and when a helper that was found cannot
+  start, exits non-zero, stops reading or produces no index. Without a
+  configured path, a helper missing from `$PATH` still means an archive without
+  search indexes. `build.rs` falls back to `OUT_DIR` for the generated header
+  when the source tree is read-only.
 - `writer`: `Creator::set_streaming_encode_threshold` to override the
   256 MiB chunked-item streaming-encode cutoff (used by tests and
   memory-constrained builds).
@@ -91,6 +92,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tests/benchmark_harnesses.rs` fault-injects stub upstream tools.
 
 ### Changed
+- `cffi` (breaking): the constants in `zimru.h` now start with `ZIMRU_`, such as
+  `ZIMRU_MAGIC`, `ZIMRU_NO_MAIN_PAGE` and `ZIMRU_NS_METADATA`, so they no longer
+  clash with macros of other headers. C and C++ callers must rename them; the
+  values, the functions and the Rust constants are unchanged.
 - C ABI: `zimru_error_code_t_InvalidArgument` (16) reports NULL or unusable
   arguments, duplicate paths and writer calls out of order. These previously
   reported `EntryNotFound` or `Io`.

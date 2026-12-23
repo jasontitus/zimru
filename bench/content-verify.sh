@@ -13,7 +13,11 @@ UP_RECREATE="$UPSTREAM_DIR/zimrecreate"
 ZIMRU_RECREATE="${ZIMRU_RECREATE:-./target/release/zimrecreate}"
 ZIMRU_DUMP="${ZIMRU_DUMP:-./target/release/zimdump}"
 ZIM_MANIFEST="${ZIM_MANIFEST:-../zimru-misc/bench/zim-manifest}"
-export XAPIANBUILDER="${XAPIANBUILDER:-../xapianbuilder/target/release/xapianbuilder}"
+# Default to a sibling checkout. zimru rejects a configured path that is missing,
+# so leave the variable alone when there is no build to point at.
+if [[ -z "${XAPIANBUILDER:-}" && -x ../xapianbuilder/target/release/xapianbuilder ]]; then
+    export XAPIANBUILDER=../xapianbuilder/target/release/xapianbuilder
+fi
 THREADS="${THREADS:-1}"
 LEVEL="${LEVEL:-19}"
 OUT="${OUT:-$(mktemp -d "${TMPDIR:-/tmp}/zverify.XXXXXX")}"

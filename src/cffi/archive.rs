@@ -614,7 +614,7 @@ pub unsafe extern "C" fn zimru_archive_main_entry(
 }
 
 /// URL-pointer index of the archive's main entry, or
-/// [`crate::header::NO_MAIN_PAGE`] (`0xFFFFFFFF`) when no main entry is set in the
+/// `ZIMRU_NO_MAIN_PAGE` (`0xFFFFFFFF`) when no main entry is set in the
 /// header. Cheaper than [`zimru_archive_main_entry`] — avoids the
 /// dirent parse and the entry-handle allocation — for callers that
 /// only need the index (e.g. the libzim-shim's `getMainEntryIndex()`,

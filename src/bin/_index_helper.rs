@@ -221,17 +221,14 @@ impl IndexHelper {
         if !want_fulltext && !want_title {
             return Ok(Self::disabled());
         }
+        // A helper that was asked for by path has to work. One that is merely
+        // absent from $PATH means no indexes.
         let explicit_or_env = explicit_path.is_some()
             || std::env::var_os("XAPIANBUILDER").is_some_and(|v| !v.is_empty());
-        let bin = match resolve_binary(explicit_path) {
+        let bin = match resolve_binary(explicit_path)? {
             Some(p) => p,
             None => {
-                if explicit_or_env {
-                    eprintln!(
-                        "[zimwriterfs] warning: configured xapianbuilder binary not found; \
-                         building ZIM without search indexes."
-                    );
-                } else if verbose {
+                if verbose {
                     eprintln!(
                         "[zimwriterfs] xapianbuilder not found on $PATH; \
                          building ZIM without search indexes. Set \
@@ -595,25 +592,42 @@ fn spawn_one(
     })
 }
 
-fn resolve_binary(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
+/// Locate the helper: `--xapianbuilder-path`, then `$XAPIANBUILDER`, then
+/// `$PATH`. Only the last may come up empty (`None`); a configured path that is
+/// not a file is an error.
+fn resolve_binary(explicit: Option<&std::path::Path>) -> std::io::Result<Option<PathBuf>> {
+    let configured = |source: &str, path: PathBuf| {
+        if path.is_file() {
+            return Ok(Some(path));
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "{source}: no xapianbuilder at {} (use --without-indexes to build without \
+                 search indexes)",
+                path.display()
+            ),
+        ))
+    };
     if let Some(p) = explicit {
-        return p.is_file().then(|| p.to_path_buf());
+        return configured("--xapianbuilder-path", p.to_path_buf());
     }
     if let Some(env_path) = std::env::var_os("XAPIANBUILDER") {
         if !env_path.is_empty() {
-            let p = PathBuf::from(env_path);
-            return p.is_file().then_some(p);
+            return configured("$XAPIANBUILDER", PathBuf::from(env_path));
         }
     }
     // Fall back to PATH lookup.
-    let path = std::env::var_os("PATH")?;
+    let Some(path) = std::env::var_os("PATH") else {
+        return Ok(None);
+    };
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join("xapianbuilder");
         if candidate.is_file() {
-            return Some(candidate);
+            return Ok(Some(candidate));
         }
     }
-    None
+    Ok(None)
 }
 
 // `wait_with_killing` is a small extension trait for the Child handle

@@ -192,8 +192,8 @@ int main(int argc, char **argv) {
      * integrity checks. Spot-check that they all return sensible
      * values on this clean fixture. */
     uint32_t mei = zimru_archive_main_entry_index(a);
-    if (mei == 0xFFFFFFFFu) {
-        DIE("main_entry_index returned NO_MAIN_PAGE on archive with main entry");
+    if (mei == ZIMRU_NO_MAIN_PAGE) {
+        DIE("main_entry_index returned ZIMRU_NO_MAIN_PAGE on archive with main entry");
     }
     fprintf(stderr, "main_entry_index: %u\n", mei);
 

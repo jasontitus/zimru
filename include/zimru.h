@@ -44,27 +44,27 @@
 /**
  * Default content namespace for "new namespace" archives.
  */
-#define NS_CONTENT_NEW 67
+#define ZIMRU_NS_CONTENT_NEW 67
 
 /**
  * Metadata namespace (new-style archives).
  */
-#define NS_METADATA 77
+#define ZIMRU_NS_METADATA 77
 
 /**
  * Well-known namespace (new-style archives).
  */
-#define NS_WELLKNOWN 87
+#define ZIMRU_NS_WELLKNOWN 87
 
 /**
  * Index namespace (search indexes etc.).
  */
-#define NS_INDEX 88
+#define ZIMRU_NS_INDEX 88
 
 /**
  * Articles namespace (legacy archives).
  */
-#define NS_ARTICLES_LEGACY 65
+#define ZIMRU_NS_ARTICLES_LEGACY 65
 
 /**
  * Default cluster-cache byte budget (sum of decompressed payload bytes
@@ -75,14 +75,14 @@
  * pass over the whole archive once can size up; memory-constrained
  * embedded callers can size down.
  */
-#define DEFAULT_CLUSTER_CACHE_MAX_BYTES ((64 * 1024) * 1024)
+#define ZIMRU_DEFAULT_CLUSTER_CACHE_MAX_BYTES ((64 * 1024) * 1024)
 
 /**
  * Decompressed-size ceiling for standard (u32 blob offsets) clusters.
  * The format cannot address payload bytes past `u32::MAX` with 4-byte
  * offsets, so anything larger is corrupt input or a decompression bomb.
  */
-#define MAX_STANDARD_CLUSTER_BYTES (uint64_t)UINT32_MAX
+#define ZIMRU_MAX_STANDARD_CLUSTER_BYTES (uint64_t)UINT32_MAX
 
 /**
  * Decompressed-size ceiling for extended (u64 blob offsets) clusters —
@@ -91,32 +91,32 @@
  * spelled as a decimal literal so the cbindgen-exported C macro stays a
  * well-defined `long long` constant (a `16 << 30` would overflow `int`).
  */
-#define MAX_EXTENDED_CLUSTER_BYTES 17179869184
+#define ZIMRU_MAX_EXTENDED_CLUSTER_BYTES 17179869184
 
-#define MIME_REDIRECT 65535
+#define ZIMRU_MIME_REDIRECT 65535
 
-#define MIME_LINKTARGET 65534
+#define ZIMRU_MIME_LINKTARGET 65534
 
-#define MIME_DELETED 65533
+#define ZIMRU_MIME_DELETED 65533
 
-#define MAGIC 72173914
+#define ZIMRU_MAGIC 72173914
 
-#define HEADER_SIZE 80
+#define ZIMRU_HEADER_SIZE 80
 
-#define NO_MAIN_PAGE UINT32_MAX
+#define ZIMRU_NO_MAIN_PAGE UINT32_MAX
 
 /**
  * Default target size for one cluster's worth of decompressed payload
  * (2 MiB — same as libzim's zimwriterfs default).
  */
-#define DEFAULT_CLUSTER_SIZE_TARGET ((2 * 1024) * 1024)
+#define ZIMRU_DEFAULT_CLUSTER_SIZE_TARGET ((2 * 1024) * 1024)
 
 /**
  * Default zstd compression level when the caller pins none and no
  * `ZSTD_CLEVEL` env override is set. Callers can select a faster level via
  * [`Creator::set_compression_level`] or `ZSTD_CLEVEL`.
  */
-#define DEFAULT_ZSTD_LEVEL 19
+#define ZIMRU_DEFAULT_ZSTD_LEVEL 19
 
 /**
  * Numeric error codes corresponding to [`crate::Error`] variants. Stable
@@ -503,7 +503,7 @@ struct zimru_entry_t *zimru_archive_main_entry(const struct zimru_archive_t *arc
 
 /**
  * URL-pointer index of the archive's main entry, or
- * [`crate::header::NO_MAIN_PAGE`] (`0xFFFFFFFF`) when no main entry is set in the
+ * `ZIMRU_NO_MAIN_PAGE` (`0xFFFFFFFF`) when no main entry is set in the
  * header. Cheaper than [`zimru_archive_main_entry`] — avoids the
  * dirent parse and the entry-handle allocation — for callers that
  * only need the index (e.g. the libzim-shim's `getMainEntryIndex()`,

@@ -62,8 +62,9 @@ struct Opts {
     /// than folded into `-j`.
     without_indexes: bool,
     /// Optional explicit path to the xapianbuilder helper binary. If
-    /// unset we look at $XAPIANBUILDER, then $PATH. Absence is
-    /// non-fatal: the ZIM is built without search indexes.
+    /// unset we look at $XAPIANBUILDER, then $PATH. A path given either
+    /// way must exist; not finding the helper on $PATH is non-fatal, and
+    /// the ZIM is built without search indexes.
     xapianbuilder_path: Option<PathBuf>,
     tags: Option<String>,
     source: Option<String>,

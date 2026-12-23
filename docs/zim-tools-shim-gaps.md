@@ -96,7 +96,7 @@ above:
 
 - `zimru_archive_main_entry_index(arc) -> uint32_t` —
   URL-pointer index of the archive's main entry, or
-  `NO_MAIN_PAGE` (0xFFFFFFFF) when none. Covers libzim's
+  `ZIMRU_NO_MAIN_PAGE` (0xFFFFFFFF) when none. Covers libzim's
   `Archive::getMainEntryIndex` (`zimcheck/checks.cpp:283`).
   Cheaper than `zimru_archive_main_entry + zimru_entry_index`
   because it skips the dirent parse and the entry handle alloc.
