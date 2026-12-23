@@ -283,11 +283,13 @@ fn cmd_list(args: &[String]) -> Result<ExitCode, Error> {
     let scope = Scope::new(&arc, opts.ns);
 
     if let Some(idx) = opts.idx {
-        return print_list_entry(&scope, &scope.entry_at(idx)?, opts.details, idx);
+        print_list_entry(&scope, &scope.entry_at(idx)?, opts.details, idx)?;
+        return Ok(ExitCode::SUCCESS);
     }
     if let Some(url) = &opts.url {
         let e = namespaces::lookup(&arc, opts.ns, url)?;
-        return print_list_entry(&scope, &e, opts.details, scope.index_of(&e)?);
+        print_list_entry(&scope, &e, opts.details, scope.index_of(&e)?)?;
+        return Ok(ExitCode::SUCCESS);
     }
     for (idx, entry) in scope.entries().enumerate() {
         print_list_entry(&scope, &entry?, opts.details, idx as u32)?;
@@ -295,16 +297,11 @@ fn cmd_list(args: &[String]) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_list_entry(
-    scope: &Scope,
-    e: &Entry,
-    details: bool,
-    local_idx: u32,
-) -> Result<ExitCode, Error> {
+fn print_list_entry(scope: &Scope, e: &Entry, details: bool, local_idx: u32) -> Result<(), Error> {
     let path = namespaces::entry_path(scope.archive, e);
     if !details {
         println!("{path}");
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
     println!("path: {path}");
     println!("* title:          {}", e.title());
@@ -328,7 +325,7 @@ fn print_list_entry(
             println!("* item size:      {sz}");
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 // ---------------- subcommand: show ----------------
