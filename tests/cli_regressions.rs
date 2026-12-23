@@ -50,15 +50,20 @@ fn zimcheck_decodes_and_resolves_valid_links() {
         "../caf&eacute;",
         "../caf%C3%A9",
         "../dir/",
-        "..//foo",
         "../Bob's",
         "../foo?a=1&amp;b=2",
         "&#104;ttps://example.org/",
         " https://example.org/ ",
         "&#32;https://example.org/",
-        "%20https://example.org/",
-        "[https://example.org/",
         " ../foo ",
+        "../f\noo",
+        // One old-style namespace prefix is looked through.
+        "../A/foo",
+        "../C/web/page",
+        "..//A/foo",
+        "?q=1",
+        "?q=1#here",
+        "#here",
     ] {
         let (code, report) = check_links(format!("<a href=\"{link}\">x</a>"));
         assert_eq!(code, 0, "{link}: {report}");
@@ -75,6 +80,19 @@ fn zimcheck_reports_broken_links() {
         ("../../foo", "../../foo is out of bounds. Article: web/page"),
         ("/foo", "/foo is an absolute path link. Article: web/page"),
         ("gone?u=http://example.org/", "web/gone"),
+        ("%20https://example.org/", "web/ https://example.org/"),
+        ("[https://example.org/", "web/[https://example.org/"),
+        ("..//foo", "'/foo'"),
+        ("..///foo", "'//foo'"),
+        ("../dir//x", "'dir//x'"),
+        (".", "'web/'"),
+        ("./", "'web/'"),
+        ("..", "(resolves to '')"),
+        ("../AB/foo", "'AB/foo'"),
+        ("../M/Title", "'M/Title'"),
+        ("a>b", "web/a>b"),
+        // Shown as the page means it, not as it is escaped.
+        ("g&amp;h", "'g&h' (resolves to 'web/g&h')"),
     ] {
         let (code, report) = check_links(format!("<a href=\"{link}\">x</a>"));
         assert_eq!(code, 1, "{link}: {report}");
@@ -149,6 +167,262 @@ fn zimdump_redirect_index_is_archive_wide_outside_the_listed_namespace() {
     assert!(list.contains("* redirect index: 3\n"), "{list}");
 }
 
+/// Every violation of the metadata rules zim-tools 3.8.0 applies.
+#[test]
+fn zimcheck_validates_metadata_values() {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let check = |change: &[(&str, &'static str, &[u8])]| {
+        let mut values: Vec<(&str, &'static str, &[u8])> = vec![
+            ("Name", "text/plain", b"name"),
+            ("Title", "text/plain", b"title"),
+            ("Language", "text/plain", b"eng,fra"),
+            ("Creator", "text/plain", b"creator"),
+            ("Publisher", "text/plain", b"publisher"),
+            ("Date", "text/plain", b"2026-12-23"),
+            ("Description", "text/plain", b"description"),
+            ("Illustration_48x48@1", "image/png", PNG),
+        ];
+        for new in change {
+            values.retain(|old| old.0 != new.0);
+            values.push(*new);
+        }
+        let mut zim = Zim::modern().html("C/page", "x");
+        for (key, mime, value) in values {
+            zim = zim.blob(&format!("M/{key}"), mime, value);
+        }
+        let dir = TempDir::new();
+        let output = run(ZIMCHECK, &["-M"], &saved(&dir, zim));
+        let failed = output.status.code() == Some(1);
+        let report = stdout(&output);
+        let errors: Vec<String> = report
+            .lines()
+            .filter_map(|line| line.strip_prefix("[ERROR] Metadata: "))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(failed, !errors.is_empty(), "{report}");
+        errors
+    };
+    let text = "text/plain";
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    for good in [
+        ("Title", text, "x".repeat(30).as_bytes()),
+        // Limits count what a reader sees as one character.
+        ("Title", text, family.repeat(30).as_bytes()),
+        ("Title", text, &[0xff; 30]),
+        ("Description", text, "x".repeat(80).as_bytes()),
+        ("LongDescription", text, "x".repeat(4000).as_bytes()),
+        ("LongDescription", text, b""),
+        ("Counter", text, b"text/html=1;image/png=2"),
+        ("X-Anything", "text/html", b""),
+    ] {
+        let shown = String::from_utf8_lossy(good.2);
+        assert_eq!(check(&[good]), [""; 0], "{}={shown}", good.0);
+    }
+    for (bad, expected) in [
+        (
+            ("Title", text, "x".repeat(31).as_bytes()),
+            &["Title must contain at most 30 characters"][..],
+        ),
+        (
+            ("Title", text, &[0xff; 31]),
+            &["Title must contain at most 30 characters"],
+        ),
+        (
+            ("Description", text, "x".repeat(81).as_bytes()),
+            &["Description must contain at most 80 characters"],
+        ),
+        (
+            ("LongDescription", text, "x".repeat(4001).as_bytes()),
+            &["LongDescription must contain at most 4000 characters"],
+        ),
+        (
+            ("LongDescription", text, b"short"),
+            &["LongDescription shouldn't be shorter than Description"],
+        ),
+        (
+            ("Name", text, b""),
+            &["Name must contain at least 1 characters"],
+        ),
+        (
+            ("Name", "text/html", b"name"),
+            &["Name has wrong MIME type: text/html"],
+        ),
+        (
+            ("Language", text, b"en"),
+            &[
+                "Language must contain at least 3 characters",
+                r"Language doesn't match regex: ^\w{3}(,\w{3})*$",
+            ],
+        ),
+        (
+            ("Date", text, b"2026-1-2"),
+            &[
+                "Date must contain at least 10 characters",
+                r"Date doesn't match regex: ^\d\d\d\d-\d\d-\d\d$",
+            ],
+        ),
+        (
+            ("Illustration_48x48@1", "text/plain", b"GIF"),
+            &[
+                r"Illustration_48x48@1 doesn't match regex: ^\x89PNG\x0d\x0a\x1a\x0a",
+                "Illustration_48x48@1 has wrong MIME type: text/plain",
+            ],
+        ),
+    ] {
+        assert_eq!(check(&[bad]), expected, "{}", bad.0);
+    }
+}
+
+#[test]
+fn zimcheck_reports_metadata_it_cannot_read() {
+    let dir = TempDir::new();
+    let zim = saved(
+        &dir,
+        Zim::modern()
+            .html("C/page", "x")
+            .redirect("M/Name", "M/Name")
+            .add("M/Title", "text/plain", Body::Damaged),
+    );
+    let report = exits_with(1, run(ZIMCHECK, &["-M"], &zim));
+    for key in ["Name", "Title"] {
+        let line = format!("Metadata: {key} cannot be read: ");
+        assert!(report.contains(&line), "{key}: {report}");
+    }
+}
+
+#[test]
+fn zimcheck_warns_about_empty_links_without_failing() {
+    let dir = TempDir::new();
+    let page = "<a href=\"\"></a><img src=\" \"><a href=\"#top\"></a>";
+    let zim = saved(&dir, Zim::modern().html("C/page", page));
+    let report = succeed(run(ZIMCHECK, &["-U"], &zim));
+    assert!(
+        report.contains("[WARNING] Empty link: Found 2 empty links in article: page\n"),
+        "{report}"
+    );
+    let json = succeed(run(ZIMCHECK, &["-UJ"], &zim));
+    for expected in ["\"check\" : \"url_empty\"", "\"count\" : \"2\""] {
+        assert!(json.contains(expected), "{expected}: {json}");
+    }
+    let report = succeed(run(ZIMCHECK, &["-X"], &zim));
+    assert!(!report.contains("Empty link"), "{report}");
+}
+
+#[test]
+fn zimcheck_quick_keeps_one_finding_of_each_kind_per_entry() {
+    let dir = TempDir::new();
+    let page = "<a href=\"b\"></a><a href=\"a\"></a><a href=\"./a\"></a>\
+                <img src=\"//x.org/1\"><img src=\"ftp://x.org/2\"><img src=\"data:,x\">";
+    let zim = saved(&dir, Zim::modern().html("C/p", page).html("C/q", page));
+    let full = exits_with(1, run(ZIMCHECK, &["-UX"], &zim));
+    assert_eq!(full.matches("Dangling link(s)").count(), 4, "{full}");
+    assert_eq!(full.matches("external dependence").count(), 4, "{full}");
+    let quick = exits_with(1, run(ZIMCHECK, &["-UXQ"], &zim));
+    assert_eq!(quick.matches("Dangling link(s)").count(), 2, "{quick}");
+    assert_eq!(quick.matches("external dependence").count(), 2, "{quick}");
+    assert!(quick.contains("'./a' (resolves to 'a')"), "{quick}");
+    // On its own the flag does not narrow the set of checks.
+    let all = exits_with(1, run(ZIMCHECK, &["--quick"], &zim));
+    assert!(all.contains("Searching for main page"), "{all}");
+}
+
+#[test]
+fn zimcheck_pairs_duplicates_with_the_first_copy() {
+    let dir = TempDir::new();
+    let mut zim = Zim::modern();
+    for (path, body) in [("a", "long"), ("b", "xy"), ("c", "long"), ("d", "xy")] {
+        zim = zim.html(&format!("C/{path}"), body);
+    }
+    let zim = saved(&dir, zim.html("C/e", "long"));
+    let report = succeed(run(ZIMCHECK, &["-R"], &zim));
+    let pairs: Vec<_> = report
+        .lines()
+        .filter_map(|line| line.strip_prefix("[WARNING] Redundant Data: "))
+        .collect();
+    assert_eq!(pairs, ["b and d", "a and c", "a and e"]);
+}
+
+#[test]
+fn zimcheck_names_the_stored_checksum_when_it_is_wrong() {
+    let dir = TempDir::new();
+    let zim = saved(&dir, Zim::modern().html("C/page", "x"));
+    let mut bytes = fs::read(&zim).unwrap();
+    let start = bytes.len() - 16;
+    bytes[start..].fill(0xab);
+    fs::write(&zim, bytes).unwrap();
+    let report = exits_with(1, run(ZIMCHECK, &["-C"], &zim));
+    let line = format!("ZIM Archive Checksum in archive: {}\n", "ab".repeat(16));
+    assert!(report.contains(&line), "{report}");
+    let report = exits_with(1, run(ZIMCHECK, &["-I"], &zim));
+    assert!(report.contains("invalid: checksum mismatch\n"), "{report}");
+}
+
+#[test]
+fn zimdump_reports_missing_entries_and_details_like_upstream() {
+    let dir = TempDir::new();
+    let zim = saved(&dir, Zim::modern().html("C/page", "x"));
+    for args in [
+        &["show", "--url=gone"][..],
+        &["show", "--idx=9"],
+        &["list", "--url=gone"],
+        &["list", "--idx=9"],
+    ] {
+        let output = run(ZIMDUMP, args, &zim);
+        assert_eq!(stderr(&output), "Entry not found\n", "{args:?}");
+        exits_with(255, output);
+    }
+    let one = succeed(run(ZIMDUMP, &["list", "--url=A/page"], &zim));
+    assert!(one.starts_with("path: page\n* title: "), "{one}");
+    let info = succeed(run(ZIMDUMP, &["info"], &zim));
+    assert!(info.contains("favicon: -\n"), "{info}");
+}
+
+/// An HTML stub in place of an image or a style sheet would break the page
+/// that uses it.
+#[cfg(unix)]
+#[test]
+fn dump_links_redirects_to_the_end_of_the_chain() {
+    let dir = TempDir::new();
+    let zim = saved(
+        &dir,
+        Zim::modern()
+            .html("C/d/e/page", "page")
+            .blob("C/logo.png", "image/png", "pixels")
+            .redirect("C/d/f/alias", "C/d/hop")
+            .redirect("C/d/hop", "C/d/e/page")
+            .redirect("C/d/icon.png", "C/logo.png")
+            .redirect("C/loop", "C/loop")
+            .blob("M/Name", "text/plain", "name")
+            .redirect("C/Name", "M/Name")
+            .add("C/lost", "", Body::RedirectIndex(9999)),
+    );
+    let root = dir.path("out");
+    // The broken redirect is reported, and costs nothing else.
+    let report = exits_with(2, dump(&zim, &root, &[]));
+    assert!(report.contains("lost: "), "{report}");
+    assert!(root.join("dump_errors.log").exists());
+    let stub = |url: &str| {
+        format!(
+            "<!DOCTYPE html><html><head><meta http-equiv=\"Content-Type\" content=\"text/html; \
+             charset=utf-8\" /><meta http-equiv=\"refresh\" content=\"0;url={url}\" /></head>\
+             <body></body></html>"
+        )
+    };
+    for (path, url) in [
+        ("d/f/alias", "../e/page"),
+        ("d/hop", "e/page"),
+        ("loop", "loop"),
+        // Not exported, so there is nothing to link to.
+        ("Name", "Name"),
+    ] {
+        let text = fs::read_to_string(root.join(path)).unwrap();
+        assert_eq!(text, stub(url), "{path}");
+    }
+    let icon = root.join("d/icon.png");
+    assert_eq!(fs::read_link(&icon).unwrap(), Path::new("../logo.png"));
+    assert_eq!(fs::read_to_string(icon).unwrap(), "pixels");
+}
+
 #[test]
 fn zimcheck_json_lists_every_failure() {
     let dir = TempDir::new();
@@ -161,9 +435,10 @@ fn zimcheck_json_lists_every_failure() {
     let report = exits_with(1, run(ZIMCHECK, &["-A", "--json"], &zim));
     for expected in [
         "Missing mandatory metadata: Title",
-        "Favicon not found.",
-        "Main page not found.",
-        "Redirect loop at: loop",
+        "Favicon is missing",
+        "Main Page Index stored in Archive Header: 4294967295",
+        "\"main_page_index\" : \"4294967295\"",
+        "Redirect loop exists from entry loop\\n",
         "\"entry_path\" : \"loop\"",
         "../up is out of bounds. Article: page",
     ] {
@@ -187,14 +462,62 @@ fn zimcheck_reports_redirect_loops_and_only_those() {
     }
     let report = exits_with(1, run(ZIMCHECK, &["-L"], &saved(&dir, zim)));
     for path in ["loop-a", "loop-b", "tail"] {
-        let line = format!("Redirect loop at: {path}\n");
+        let line = format!("Redirect loop exists from entry {path}\n");
         assert_eq!(report.matches(&line).count(), 1, "{path}: {report}");
     }
     assert!(
-        report.contains("Redirect to missing entry 9999 at: wild\n"),
+        report.contains("Redirect to missing entry 9999 from entry wild\n"),
         "{report}"
     );
     assert!(!report.contains("chain"), "{report}");
+}
+
+#[test]
+fn long_redirect_chains_are_followed() {
+    let dir = TempDir::new();
+    let mut zim = Zim::modern()
+        .main("C/hop-000")
+        .blob("C/logo.png", "image/png", "pixels")
+        .redirect("C/hop-100", "C/logo.png");
+    for i in 0..100 {
+        zim = zim.redirect(&format!("C/hop-{i:03}"), &format!("C/hop-{:03}", i + 1));
+    }
+    let zim = saved(&dir, zim);
+    succeed(run(ZIMCHECK, &["-P"], &zim));
+    let info = succeed(run(ZIMDUMP, &["info"], &zim));
+    assert!(info.contains("main page: logo.png\n"), "{info}");
+    #[cfg(unix)]
+    {
+        let root = dir.path("out");
+        succeed(dump(&zim, &root, &[]));
+        let link = fs::read_link(root.join("hop-000")).unwrap();
+        assert_eq!(link, Path::new("logo.png"));
+    }
+}
+
+#[test]
+fn zimdump_namespace_options_agree_on_modern_archives() {
+    let dir = TempDir::new();
+    let zim = saved(
+        &dir,
+        Zim::modern()
+            .html("C/Language", "article")
+            .blob("M/Language", "text/plain", "eng"),
+    );
+    for args in [&["list"][..], &["list", "--ns=A"], &["list", "--ns=C"]] {
+        assert_eq!(succeed(run(ZIMDUMP, args, &zim)), "Language\n", "{args:?}");
+    }
+    let info = succeed(run(ZIMDUMP, &["info", "--ns=A"], &zim));
+    assert!(info.contains("count-entries: 1\n"), "{info}");
+    for (args, body) in [
+        (&["show", "--ns=A", "--idx=0"][..], "article"),
+        (&["show", "--url=Language"], "article"),
+        (&["show", "--url=A/Language"], "article"),
+        (&["show", "--url=M/Language"], "eng"),
+        (&["show", "--idx=1"], "eng"),
+    ] {
+        assert_eq!(succeed(run(ZIMDUMP, args, &zim)), body, "{args:?}");
+    }
 }
 
 #[test]
@@ -471,6 +794,7 @@ mod writer {
         tar.extend_from_slice(page.as_bytes());
         fs::write(root.join("docs.tar"), tar).unwrap();
         fs::write(root.join("log.vue"), "<template><header>hi</header>").unwrap();
+        fs::write(root.join("film.vtt"), "WEBVTT\n").unwrap();
         fs::write(root.join("app.wasm"), b"\0asm\x01\0\0\0").unwrap();
         let zim = dir.path("out.zim");
         succeed(write_site(&root, &zim, &["--without-indexes"]));
@@ -481,6 +805,7 @@ mod writer {
             ("blob.unknown", "application/octet-stream"),
             ("docs.tar", "application/octet-stream"),
             ("log.vue", "text/plain"),
+            ("film.vtt", "text/vtt"),
             ("app.wasm", "application/wasm"),
         ] {
             assert_eq!(archive.get_item(path).unwrap().mimetype(), mime, "{path}");
@@ -636,6 +961,45 @@ mod writer {
             .unwrap();
         assert_eq!(icon.mimetype(), "image/png");
         assert_eq!(icon.bytes().unwrap(), b"pixels");
+    }
+
+    /// Other writers store titles that span lines. Those are cleaned, all
+    /// others are copied as they are, and paths are never altered.
+    #[test]
+    fn recreate_cleans_titles_with_control_characters() {
+        let dir = TempDir::new();
+        let source = saved(
+            &dir,
+            Zim::modern()
+                .html("C/lines", "x")
+                .titled("\n  Two\r\n\tlines \u{1}of\u{85}te\u{9f}xt\u{7f}\n")
+                .html("C/nothing", "x")
+                .titled("\n\u{1}\u{80}")
+                .html("C/plain", "x")
+                .titled("  kept \u{a0} as  is ")
+                .html("C/untitled", "x")
+                .redirect("C/redirect", "C/lines")
+                .titled("To\ttwo\nlines"),
+        );
+        let zim = dir.path("out.zim");
+        succeed(recreate(&source, &zim, &["--without-indexes"]));
+        let archive = Archive::open(&zim).unwrap();
+        for (path, title) in [
+            ("lines", "Two lines of text"),
+            ("nothing", "nothing"),
+            ("plain", "  kept \u{a0} as  is "),
+            ("untitled", "untitled"),
+            ("redirect", "To two lines"),
+        ] {
+            let entry = archive.get_entry_by_path(path).unwrap();
+            assert_eq!(entry.title(), title, "{path}");
+        }
+
+        let source = saved(&dir, Zim::modern().html("C/a\nb", "x").titled("fine"));
+        let refused = dir.path("refused.zim");
+        let message = exits_with(1, recreate(&source, &refused, &["--without-indexes"]));
+        assert!(message.contains(r#""C/a\nb""#), "{message}");
+        assert!(!refused.exists());
     }
 
     /// Both writers index the same thing: HTML entries and the redirects

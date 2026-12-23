@@ -344,15 +344,15 @@ fn recreate_preserves_legacy_namespace_links_main_and_redirects() {
 }
 
 #[test]
-fn split_roundtrip_uses_physical_cluster_boundaries_and_normalizes_prefix() {
+fn split_roundtrip_uses_physical_cluster_boundaries_and_the_given_prefix() {
     let dir = TempDir::new();
     let source = dir.path("source.zim");
-    let prefix = dir.path("parts.zim");
+    let prefix = dir.path("parts.");
     let (bytes, offsets) = modern_fixture(8, 700);
     fs::write(&source, &bytes).unwrap();
     // Fits the table region and at least one cluster, but not two clusters.
     let size = 1200;
-    assert_success(split(&source, &dir.path("parts"), size, false));
+    assert_success(split(&source, &prefix, size, false));
     let mut joined = Vec::new();
     let mut count = 0;
     while part_path(&prefix, count).exists() {

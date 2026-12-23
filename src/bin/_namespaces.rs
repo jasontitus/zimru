@@ -52,22 +52,74 @@ pub fn effective_namespace(archive: &Archive, requested: u8) -> u8 {
     }
 }
 
-/// Resolve a user-supplied path to an entry. The plain path wins; without
-/// an explicit namespace, `<namespace>/<path>` (`M/Title`, `-/style.css`) is
-/// the fallback. Trying the plain path first keeps a content path that
-/// begins with a one-character directory (`C/A/Home`, as `zimrecreate`
-/// writes for legacy sources) reachable under its own name.
-pub fn lookup(archive: &Archive, requested: Option<u8>, path: &str) -> Result<Entry, Error> {
-    let namespace = effective_namespace(archive, requested.unwrap_or(NS_ARTICLES_LEGACY));
-    let plain = archive.entry_by_ns_path(namespace, path);
-    if plain.is_err() && requested.is_none() {
-        if let [ns, b'/', _, ..] = *path.as_bytes() {
-            if ns.is_ascii_alphanumeric() || ns == b'-' {
-                if let Ok(hit) = archive.entry_by_ns_path(ns, &path[2..]) {
-                    return Ok(hit);
-                }
+/// Find content by a link target or a listed path, by the rules zim-tools
+/// 3.8.0 shows: the path itself wins. Failing that, one leading `X/` or `/X/`
+/// is taken for a namespace prefix, on modern archives whatever the letter,
+/// and a legacy archive accepts a path that lacks its prefix.
+pub fn find_content(archive: &Archive, path: &str) -> Result<Entry, Error> {
+    let exact = archive.get_entry_by_path(path);
+    if exact.is_ok() {
+        return exact;
+    }
+    if let Some((namespace, rest)) = split_prefix(path.strip_prefix('/').unwrap_or(path)) {
+        let namespace = if is_legacy(archive) {
+            namespace
+        } else {
+            NS_CONTENT_NEW
+        };
+        if let Ok(entry) = archive.entry_by_ns_path(namespace, rest) {
+            return Ok(entry);
+        }
+    }
+    if is_legacy(archive) {
+        for namespace in [NS_ARTICLES_LEGACY, b'I', b'J', b'-'] {
+            if let Ok(entry) = archive.entry_by_ns_path(namespace, path) {
+                return Ok(entry);
             }
         }
     }
-    plain
+    exact
+}
+
+/// Split `A/Home` into its namespace and path.
+fn split_prefix(path: &str) -> Option<(u8, &str)> {
+    match *path.as_bytes() {
+        [namespace, b'/', _, ..] if namespace != b'/' => Some((namespace, &path[2..])),
+        _ => None,
+    }
+}
+
+/// The page icon: the 48x48 illustration, or what older archives have in
+/// its place.
+pub fn favicon(archive: &Archive) -> Option<Entry> {
+    [
+        (NS_METADATA, "Illustration_48x48@1"),
+        (b'-', "favicon"),
+        (b'-', "favicon.png"),
+        (b'I', "favicon"),
+        (b'I', "favicon.png"),
+    ]
+    .into_iter()
+    .find_map(|(namespace, path)| archive.entry_by_ns_path(namespace, path).ok())
+}
+
+/// Resolve a user-supplied path to an entry: in `requested` if given, else
+/// content of that very path, then `<namespace>/<path>` outside the content
+/// (`M/Title`, `W/mainPage`), then whatever [`find_content`] makes of it.
+/// Exact content comes first, which keeps a path that begins with a
+/// one-character directory (`C/A/Home`, as `zimrecreate` writes for legacy
+/// sources) reachable under its own name.
+pub fn lookup(archive: &Archive, requested: Option<u8>, path: &str) -> Result<Entry, Error> {
+    if let Some(namespace) = requested {
+        return archive.entry_by_ns_path(effective_namespace(archive, namespace), path);
+    }
+    if let Ok(entry) = archive.get_entry_by_path(path) {
+        return Ok(entry);
+    }
+    if let Some((namespace, rest)) = split_prefix(path) {
+        if let Ok(entry) = archive.entry_by_ns_path(namespace, rest) {
+            return Ok(entry);
+        }
+    }
+    find_content(archive, path)
 }

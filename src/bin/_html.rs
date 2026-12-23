@@ -1,5 +1,16 @@
-//! Small HTML text helpers shared by `zimcheck` and `zimwriterfs`.
+//! Small HTML text helpers shared by `zimcheck`, `zimdump` and `zimwriterfs`.
+
+// Every binary includes this file and uses the subset it needs.
+#![allow(dead_code)]
+
 use std::borrow::Cow;
+
+/// Whether content of this MIME type is an HTML page. Parameters are allowed:
+/// web crawls label pages `text/html;charset=utf-8` or `text/html;raw=true`.
+pub fn is_html_mime(mime: &str) -> bool {
+    let essence = mime.split(';').next().unwrap_or(mime);
+    essence.trim_ascii().eq_ignore_ascii_case("text/html")
+}
 
 /// Names of U+00A0..=U+00FF, in code point order.
 const LATIN1: [&str; 96] = [

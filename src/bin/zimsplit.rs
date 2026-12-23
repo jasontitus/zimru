@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 //! `zimsplit` — split an archive at cluster boundaries.
 //!
-//! Parts are named `<prefix>aa`, `<prefix>ab`, …, `<prefix>zz`, where
-//! the prefix ends in `.zim` (appended if needed). Concatenating the
-//! parts reconstructs the original file without rewriting any bytes.
+//! Parts are named `<prefix>aa`, `<prefix>ab`, …, `<prefix>zz`; the prefix
+//! is the name of the source unless `--prefix` says otherwise. Concatenating
+//! the parts reconstructs the original file without rewriting any bytes.
 //!
 //! `--size=N` is a maximum part size, defaulting to 2_000_000_000 bytes.
 //! `--force` allows an indivisible region to exceed that limit; it never
@@ -201,11 +201,6 @@ fn run(file: &str, prefix: &str, size: u64, force: bool) -> Result<(), Error> {
     }
     let archive = Archive::open(file)?;
     let ends = part_ends(&archive, size, force)?;
-    let prefix = if prefix.ends_with(".zim") {
-        prefix.to_owned()
-    } else {
-        format!("{prefix}.zim")
-    };
     let paths: Vec<PathBuf> = (0..ends.len())
         .map(|index| {
             PathBuf::from(format!(

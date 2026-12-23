@@ -306,21 +306,13 @@ fn html_redirects_are_relative_to_nested_and_exception_destinations_and_escaped(
     ] {
         let html = fs::read_to_string(root.join(file)).unwrap();
         let url = format!("{prefix}dest/quo%22te%3C%26%27%3F%23%25.html");
-        assert!(html.contains(&format!("href=\"{url}\"")), "{html}");
-        assert!(
-            html.contains(&format!("content=\"0; url={url}\"")),
-            "{html}"
-        );
-        assert!(
-            html.contains("quo&quot;te&lt;&amp;&#39;?#%.html</a>"),
-            "{html}"
-        );
+        assert!(html.contains(&format!("content=\"0;url={url}\"")), "{html}");
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn symbolic_redirects_keep_single_step_targets_and_fallback_depth() {
+fn symbolic_redirects_lead_to_the_final_target_from_any_depth() {
     let work = Workspace::new();
     let archive = work.path("input.zim");
     let root = work.path("root");
@@ -337,7 +329,7 @@ fn symbolic_redirects_keep_single_step_targets_and_fallback_depth() {
     assert_success(&dump(&archive, &root, true));
     assert_eq!(
         fs::read_link(root.join("alias")).unwrap(),
-        PathBuf::from("./nested/alias")
+        PathBuf::from("target")
     );
     assert_eq!(
         fs::read_link(root.join("nested/alias")).unwrap(),
