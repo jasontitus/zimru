@@ -179,7 +179,8 @@ pub fn decompress_frames<E: Executor>(
     let spans: Vec<FrameSpan> = split_frames(src)?.into_iter().filter(|s| !s.skippable).collect();
     let mut total: u64 = 0;
     for s in &spans {
-        total += s.content_size.ok_or(Error::Parameter("parallel decoding needs every frame's content size"))?;
+        let size = s.content_size.ok_or(Error::Parameter("parallel decoding needs every frame's content size"))?;
+        total = total.checked_add(size).ok_or(Error::OutputLimit)?;
     }
     if total > max_output as u64 {
         return Err(Error::OutputLimit);

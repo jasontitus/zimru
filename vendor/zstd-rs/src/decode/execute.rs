@@ -20,6 +20,8 @@ pub struct Exec<'a> {
     frame_start: usize,
     window: usize,
     dict: &'a [u8],
+    /// `pos` when this block started.
+    block_start: usize,
     /// Largest `pos` the caller allows.
     limit: usize,
     /// Largest `pos` this block may reach (Block_Maximum_Size past its start).
@@ -30,10 +32,10 @@ pub struct Exec<'a> {
 }
 
 impl<'a> Exec<'a> {
-    /// Starts a block at `pos`. `buf` grows on demand (doubling, never past the
-    /// block or caller cap), keeping `SLACK` writable bytes past the logical end.
+    /// Starts a block at `pos`. `buf` grows on demand (doubling the block's output, never past
+    /// the block or caller cap), keeping `SLACK` writable bytes past the logical end.
     pub fn new(buf: &'a mut Vec<u8>, pos: usize, frame_start: usize, dict: &'a [u8], limit: usize, block_max: usize, window: usize, allocation_limit: usize) -> Self {
-        Exec { buf, pos, frame_start, window, dict, limit, allocation_limit, block_end: pos.saturating_add(block_max), lit_pos: 0 }
+        Exec { buf, pos, frame_start, window, dict, block_start: pos, limit, allocation_limit, block_end: pos.saturating_add(block_max), lit_pos: 0 }
     }
 
     #[inline(always)]
@@ -54,7 +56,10 @@ impl<'a> Exec<'a> {
     #[cold]
     fn grow(&mut self, end: usize) -> Result<()> {
         let cap = self.limit.min(self.block_end);
-        let want = (self.buf.len().saturating_mul(2)).max(end).min(cap).max(end);
+        // The caller drops the unused tail after every block. Grow by this block's
+        // output, not the whole buffer, or each tiny block would zero 128 KiB.
+        let spare = (end - self.block_start).max(1024);
+        let want = end.saturating_add(spare).min(cap).max(end);
         let want = want.saturating_add(SLACK).min(self.allocation_limit);
         super::reserve_output(self.buf, want, self.allocation_limit)?;
         self.buf.resize(want, 0);
@@ -184,6 +189,17 @@ mod tests {
         let end = ex.pos;
         buf.truncate(end);
         Ok(buf)
+    }
+
+    #[test]
+    fn a_small_block_after_a_large_output_grows_the_buffer_a_little() {
+        let pos = 1 << 20;
+        let mut buf = alloc::vec![0; pos];
+        let mut ex = Exec::new(&mut buf, pos, 0, &[], 2 * pos, BLOCK_MAX, BLOCK_MAX, 2 * pos);
+        ex.sequence(&[1; 16], 16, 16, 16, 1).unwrap();
+        ex.finish(&[1; 16], 16).unwrap();
+        assert_eq!(ex.pos, pos + 32);
+        assert!(buf.len() < pos + 4096, "zero-filled {} bytes for 32", buf.len() - pos);
     }
 
     #[test]

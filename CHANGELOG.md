@@ -138,6 +138,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discards queued clusters instead of compressing them first.
 - `zimru_item_read_at` decodes a compressed cluster once per call when the
   cluster cache cannot hold it, not once per 64 KiB.
+- `cluster`: Zstandard frames made of many tiny blocks no longer zero-fill up
+  to 128 KiB per block, so such a cluster cannot cost far more CPU than its
+  size suggests.
 - `reader`: article and media counts read two fields per entry, a missing
   title is looked for only within its namespace, and full scans no longer
   occupy the page slots reserved for lookups.
