@@ -84,6 +84,14 @@ fn independent_frames_decode_in_parallel() {
 }
 
 #[test]
+fn declared_sizes_that_overflow_their_sum_are_rejected() {
+    // Two empty raw frames, each declaring 2^63 bytes of content.
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0x80, 1, 0, 0];
+    let result = par::decompress_frames(&Sequential, &frame.repeat(2), None, 1000, &mut Vec::new());
+    assert_eq!(result, Err(zstd_rs::Error::OutputLimit));
+}
+
+#[test]
 fn bad_plans_are_rejected() {
     let data = common::text(10_000, 1);
     let mut jobs = par::plan(data.len(), 4096, 0).unwrap();

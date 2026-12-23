@@ -1088,6 +1088,59 @@ fn modern_article_listing_wins_over_coexisting_full_tables() {
 }
 
 #[test]
+fn title_fallback_and_ranges_cover_every_namespace_byte() {
+    let art = |namespace, url, title, blob| {
+        Dir::Art(Article {
+            namespace,
+            url,
+            title,
+            mime: 0,
+            cluster: 0,
+            blob,
+        })
+    };
+    let dirents = [
+        art(b'C', "a", "Same", 0),
+        art(b'M', "k", "Same", 1),
+        art(b'X', "listing/titleOrdered/v1", "", 2),
+        art(0xff, "z", "Last", 3),
+    ];
+    let zim = build_zim(
+        true,
+        None,
+        &dirents,
+        &[0, 1, 2, 3],
+        &[build_uncompressed_cluster(&[
+            b"a",
+            b"m",
+            &0u32.to_le_bytes(),
+            b"z",
+        ])],
+        &["text/html"],
+        false,
+    );
+    let path = write_temp("title_namespaces", &zim);
+    let archive = Archive::open(&path).unwrap();
+    // The v1 subset lists only C/a, so the others come from the fallback.
+    for (ns, title, url) in [
+        (b'C', "Same", "a"),
+        (b'M', "Same", "k"),
+        (0xff, "Last", "z"),
+    ] {
+        let entry = archive.entry_by_ns_title(ns, title).unwrap();
+        assert_eq!((entry.namespace(), entry.path()), (ns, url));
+    }
+    assert!(matches!(
+        archive.entry_by_ns_title(b'M', "Last"),
+        Err(Error::EntryNotFound)
+    ));
+    assert_eq!(archive.namespace_range(0xff).unwrap(), 3..4);
+    assert_eq!(archive.entry_count_in_namespace(0xff).unwrap(), 1);
+    assert_eq!(archive.entry_count_in_namespace(b'D').unwrap(), 0);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn title_integrity_checks_every_table_not_just_the_selected_subset() {
     let full = [1, 2, 0, 3, 4, 5];
     let duplicate = [1, 2, 0, 3, 4, 4];

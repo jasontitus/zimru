@@ -16,15 +16,24 @@
 //!   -d N    number of distinct random articles    (default = -r)
 //!   -v      print version and exit
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use zimru::{Archive, Entry};
 
+#[path = "_args.rs"]
+mod args;
+#[path = "_namespaces.rs"]
+mod namespaces;
+
 const VERSION: &str = "zimbench (zimru) 0.1.0";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let args = match args::utf8_args("zimbench") {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
     let mut n: usize = 1000;
     let mut r: Option<usize> = None;
     let mut d: Option<usize> = None;
@@ -37,17 +46,17 @@ fn main() -> ExitCode {
                 println!("{VERSION}");
                 return ExitCode::SUCCESS;
             }
-            "-n" => {
+            "-n" | "-r" | "-d" => {
                 i += 1;
-                n = args.get(i).and_then(|x| x.parse().ok()).unwrap_or(n);
-            }
-            "-r" => {
-                i += 1;
-                r = args.get(i).and_then(|x| x.parse().ok());
-            }
-            "-d" => {
-                i += 1;
-                d = args.get(i).and_then(|x| x.parse().ok());
+                let Some(count) = args.get(i).and_then(|x| x.parse().ok()) else {
+                    eprintln!("zimbench: `{a}` requires a non-negative integer");
+                    return ExitCode::from(2);
+                };
+                match a.as_str() {
+                    "-n" => n = count,
+                    "-r" => r = Some(count),
+                    _ => d = Some(count),
+                }
             }
             other if other.starts_with('-') => {
                 eprintln!("zimbench: unrecognized option '{other}'");
@@ -55,6 +64,10 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             _ => {
+                if file.is_some() {
+                    eprintln!("zimbench: unexpected positional argument `{a}`");
+                    return ExitCode::from(2);
+                }
                 file = Some(a.clone());
             }
         }
@@ -71,6 +84,8 @@ fn main() -> ExitCode {
     };
     match run(&file, n, r, d) {
         Ok(()) => ExitCode::SUCCESS,
+        // The reader (`head`, a pager) has seen enough.
+        Err(zimru::Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("zimbench: {e}");
             ExitCode::FAILURE
@@ -80,33 +95,39 @@ fn main() -> ExitCode {
 
 fn run(file: &str, n: usize, r: usize, d: usize) -> Result<(), zimru::Error> {
     let arc = Archive::open(file)?;
+    let mut out = io::stdout().lock();
 
     // ---- Phase 1: collect URLs (matching upstream verbose output) ----
-    let mut urls: Vec<(u8, String)> = Vec::with_capacity(n);
+    let mut urls: Vec<(u8, String)> = Vec::new();
     let mut found = 0usize;
     for entry in arc.iter_by_path() {
         let e = entry?;
         if e.is_redirect() {
             continue;
         }
-        if e.namespace() != b'C' {
+        if !namespaces::is_content(&arc, e.namespace()) {
             continue;
         }
         urls.push((e.namespace(), e.path().to_string()));
         found += 1;
-        println!("check url {}\t{} found", e.path(), found);
+        writeln!(
+            out,
+            "check url {}\t{} found",
+            namespaces::entry_path(&arc, &e),
+            found
+        )?;
         if urls.len() >= n {
             break;
         }
     }
-    println!("{} urls collected", urls.len());
+    writeln!(out, "{} urls collected", urls.len())?;
 
     if urls.is_empty() {
-        println!("Cannot find entry");
+        writeln!(out, "Cannot find entry")?;
         return Ok(());
     }
 
-    println!("collect random urls");
+    writeln!(out, "collect random urls")?;
     let actual_d = d.min(urls.len());
     let mut rng = SplitMix64::new(0xDEADBEEFCAFEF00D);
     // Partial Fisher–Yates so exactly `actual_d` DISTINCT urls are
@@ -131,19 +152,20 @@ fn run(file: &str, n: usize, r: usize, d: usize) -> Result<(), zimru::Error> {
         bytes += item.get_data()?.size() as u64;
     }
     let lin = start.elapsed();
-    println!(
+    writeln!(
+        out,
         "linear access: {} reads, {} bytes, {:.3}s, {:.2} MB/s",
         urls.len(),
         bytes,
         lin.as_secs_f64(),
         bytes as f64 / 1_048_576.0 / lin.as_secs_f64().max(1e-9)
-    );
+    )?;
 
     // ---- Phase 3: random access ----
     if random_urls.is_empty() {
         // `-d 0` leaves nothing to sample; skip rather than panic on
         // the modulo below.
-        println!("random access: skipped (no random urls selected)");
+        writeln!(out, "random access: skipped (no random urls selected)")?;
         return Ok(());
     }
     let start = Instant::now();
@@ -156,13 +178,14 @@ fn run(file: &str, n: usize, r: usize, d: usize) -> Result<(), zimru::Error> {
         bytes += item.get_data()?.size() as u64;
     }
     let rnd = start.elapsed();
-    println!(
+    writeln!(
+        out,
         "random access: {} reads, {} bytes, {:.3}s, {:.2} MB/s",
         r,
         bytes,
         rnd.as_secs_f64(),
         bytes as f64 / 1_048_576.0 / rnd.as_secs_f64().max(1e-9)
-    );
+    )?;
 
     Ok(())
 }

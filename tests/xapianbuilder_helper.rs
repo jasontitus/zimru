@@ -9,7 +9,7 @@
 
 #![cfg(all(feature = "writer", feature = "cli"))]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn xapianbuilder_on_path() -> Option<PathBuf> {
@@ -130,52 +130,91 @@ fn builds_indexes_when_xapianbuilder_available() {
     );
 }
 
+/// Both writers over a minimal corpus, without a configured helper.
+fn writer_commands(html_dir: &Path, source: &Path, output: &Path) -> [Command; 2] {
+    let mut create = Command::new(zimwriterfs_bin());
+    create
+        .args([
+            "--welcome=index.html",
+            "--illustration=icon48.png",
+            "--language=eng",
+            "--name=demo",
+            "--title=Demo",
+            "--description=demo",
+            "--creator=test",
+            "--publisher=test",
+        ])
+        .arg(html_dir)
+        .arg(output);
+    let mut recreate = Command::new(env!("CARGO_BIN_EXE_zimrecreate"));
+    recreate.arg(source).arg(output);
+    [create, recreate].map(|mut command| {
+        command.env_remove("XAPIANBUILDER");
+        command
+    })
+}
+
 #[test]
-fn builds_zim_without_indexes_when_helper_missing() {
+fn configured_helper_path_must_exist() {
+    let dir = workdir("bogus_xb");
+    let html_dir = dir.join("html");
+    std::fs::create_dir_all(&html_dir).unwrap();
+    write_minimal_corpus(&html_dir);
+    let source = dir.join("source.zim");
+    let [mut create, _] = writer_commands(&html_dir, &source, &source);
+    assert!(create.arg("--without-indexes").status().unwrap().success());
+
+    let output_path = dir.join("out.zim");
+    let bogus = dir.join("no-such-helper");
+    // A directory is no helper either.
+    for helper in [&bogus, &html_dir] {
+        for by_flag in [true, false] {
+            for mut command in writer_commands(&html_dir, &source, &output_path) {
+                std::fs::write(&output_path, "previous archive").unwrap();
+                if by_flag {
+                    command.arg("--xapianbuilder-path").arg(helper);
+                } else {
+                    command.env("XAPIANBUILDER", helper);
+                }
+                let result = command.output().unwrap();
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(!result.status.success(), "{command:?}: {stderr}");
+                assert!(stderr.contains(helper.to_str().unwrap()), "{stderr}");
+                assert_eq!(std::fs::read(&output_path).unwrap(), b"previous archive");
+            }
+        }
+    }
+    // Nothing but the inputs and the untouched output is left behind.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+
+    // No index is wanted, so the helper does not matter.
+    for mut command in writer_commands(&html_dir, &source, &output_path) {
+        command.arg("--without-indexes");
+        command.arg("--xapianbuilder-path").arg(&bogus);
+        assert!(command.status().unwrap().success(), "{command:?}");
+    }
+}
+
+#[test]
+fn builds_zim_without_indexes_when_helper_is_not_on_path() {
     let dir = workdir("no_xb");
     let html_dir = dir.join("html");
     std::fs::create_dir_all(&html_dir).unwrap();
     write_minimal_corpus(&html_dir);
-    let zim_path = dir.join("out.zim");
-
-    // Point at a path that definitely doesn't exist; the writer
-    // should warn on stderr (even without --verbose) and proceed.
-    let bogus = PathBuf::from("/nonexistent/xapianbuilder");
-    let mut cmd = Command::new(zimwriterfs_bin());
-    cmd.args([
-        "--welcome=index.html",
-        "--illustration=icon48.png",
-        "--language=eng",
-        "--name=demo",
-        "--title=Demo",
-        "--description=demo",
-        "--creator=test",
-        "--publisher=test",
-    ])
-    .arg("--xapianbuilder-path")
-    .arg(&bogus)
-    .arg(&html_dir)
-    .arg(&zim_path);
-    let out = cmd.output().expect("zimwriterfs spawn");
-    assert!(out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("xapianbuilder"),
-        "expected missing explicit helper warning on stderr; got: {stderr}"
-    );
-
-    let entries = list_x_namespace(&zim_path);
-    // Listing index is auto-emitted by the writer, so it's fine if
-    // X/listing/* is present — just assert the fulltext/title pair
-    // isn't.
-    assert!(
-        !entries.contains(&"fulltext/xapian".to_string()),
-        "fulltext/xapian unexpectedly present: {entries:?}"
-    );
-    assert!(
-        !entries.contains(&"title/xapian".to_string()),
-        "title/xapian unexpectedly present: {entries:?}"
-    );
+    // The first command writes what the second one recreates.
+    let source = dir.join("source.zim");
+    let [mut create, _] = writer_commands(&html_dir, &source, &source);
+    let output = dir.join("out.zim");
+    let [_, mut recreate] = writer_commands(&html_dir, &source, &output);
+    for (command, zim) in [(&mut create, &source), (&mut recreate, &output)] {
+        // An empty $XAPIANBUILDER counts as unset.
+        command.env("PATH", &html_dir).env("XAPIANBUILDER", "");
+        assert!(command.status().unwrap().success(), "{command:?}");
+        let entries = list_x_namespace(zim);
+        for index in ["fulltext/xapian", "title/xapian"] {
+            assert!(!entries.iter().any(|entry| entry == index), "{entries:?}");
+        }
+    }
 }
 
 #[test]

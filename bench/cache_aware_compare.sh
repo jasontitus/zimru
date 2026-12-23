@@ -77,7 +77,11 @@ SHIM_ZIMDUMP="$(patch_to_shim "$REAL_BIN_DIR/zimdump")"
 # Cache-warmer: read every byte of the inputs into the OS page cache.
 # hyperfine runs this before every timed iteration, so each run
 # starts from the same warm state.
-WARM="cat \"$ZIM\" > /dev/null"
+# hyperfine takes each command as one shell string, so everything
+# interpolated below goes through `q`.
+q() { printf '%q' "$1"; }
+ZIM_Q=$(q "$ZIM")
+WARM="cat $ZIM_Q > /dev/null"
 
 run() {
   local label="$1"; shift
@@ -91,21 +95,21 @@ echo "ZIM: $ZIM ($(stat -f %z "$ZIM" | numfmt --to=iec --suffix=B))"
 
 run "zimcheck -I (integrity)" \
   --prepare "$WARM" \
-  -n "real libzim"  "$REAL_ZIMCHECK -I $ZIM" \
-  -n "shim+zimru"   "$SHIM_ZIMCHECK -I $ZIM" \
-  -n "zimru native" "$ZIMRU_BIN_DIR/zimcheck -I $ZIM"
+  -n "real libzim"  "$(q "$REAL_ZIMCHECK") -I $ZIM_Q" \
+  -n "shim+zimru"   "$(q "$SHIM_ZIMCHECK") -I $ZIM_Q" \
+  -n "zimru native" "$(q "$ZIMRU_BIN_DIR/zimcheck") -I $ZIM_Q"
 
 run "zimcheck -C (MD5 trailer)" \
   --prepare "$WARM" \
-  -n "real libzim"  "$REAL_ZIMCHECK -C $ZIM" \
-  -n "shim+zimru"   "$SHIM_ZIMCHECK -C $ZIM" \
-  -n "zimru native" "$ZIMRU_BIN_DIR/zimcheck -C $ZIM"
+  -n "real libzim"  "$(q "$REAL_ZIMCHECK") -C $ZIM_Q" \
+  -n "shim+zimru"   "$(q "$SHIM_ZIMCHECK") -C $ZIM_Q" \
+  -n "zimru native" "$(q "$ZIMRU_BIN_DIR/zimcheck") -C $ZIM_Q"
 
 run "zimdump info" \
   --prepare "$WARM" \
-  -n "real libzim"  "$REAL_ZIMDUMP info $ZIM" \
-  -n "shim+zimru"   "$SHIM_ZIMDUMP info $ZIM" \
-  -n "zimru native" "$ZIMRU_BIN_DIR/zimdump info $ZIM"
+  -n "real libzim"  "$(q "$REAL_ZIMDUMP") info $ZIM_Q" \
+  -n "shim+zimru"   "$(q "$SHIM_ZIMDUMP") info $ZIM_Q" \
+  -n "zimru native" "$(q "$ZIMRU_BIN_DIR/zimdump") info $ZIM_Q"
 
 if [[ -n "$SITE" && -d "$SITE" ]]; then
   if [[ -z "$ICON" || ! -f "$ICON" ]]; then
@@ -118,36 +122,37 @@ if [[ -n "$SITE" && -d "$SITE" ]]; then
     SHIM_ZIMWRITERFS="$(patch_to_shim "$REAL_BIN_DIR/zimwriterfs")"
     ZIMRU_ZIMWRITERFS="$ZIMRU_BIN_DIR/zimwriterfs"
     OUT="${SHIM_BINS_DIR}"
-    ICON_NAME="$(basename "$ICON")"
+    SITE_Q=$(q "$SITE")
+    ICON_Q=$(q "$(basename "$ICON")")
 
     echo
     echo "## Writer workloads (input dir pre-read before each run)"
     # Three separate hyperfine calls so each variant's output ZIM
     # survives for the validation step below. zimwriterfs refuses to
     # overwrite, so each prepare hook only `rm`s its own output.
-    REAL_PREPARE="rm -f \"$OUT/wfs_real.zim\" && find \"$SITE\" -type f -exec cat {} \\; > /dev/null"
-    SHIM_PREPARE="rm -f \"$OUT/wfs_shim.zim\" && find \"$SITE\" -type f -exec cat {} \\; > /dev/null"
-    NATIVE_PREPARE="rm -f \"$OUT/wfs_native.zim\" && find \"$SITE\" -type f -exec cat {} \\; > /dev/null"
+    REAL_PREPARE="rm -f $(q "$OUT/wfs_real.zim") && find $SITE_Q -type f -exec cat {} \\; > /dev/null"
+    SHIM_PREPARE="rm -f $(q "$OUT/wfs_shim.zim") && find $SITE_Q -type f -exec cat {} \\; > /dev/null"
+    NATIVE_PREPARE="rm -f $(q "$OUT/wfs_native.zim") && find $SITE_Q -type f -exec cat {} \\; > /dev/null"
 
     echo
     echo "==> zimwriterfs (real libzim)"
     hyperfine --warmup 1 --runs 5 --prepare "$REAL_PREPARE" \
-      "$REAL_ZIMWRITERFS -w index.html -I $ICON_NAME -l eng -n t -t T -d d -c c -p p $SITE $OUT/wfs_real.zim"
+      "$(q "$REAL_ZIMWRITERFS") -w index.html -I $ICON_Q -l eng -n t -t T -d d -c c -p p $SITE_Q $(q "$OUT/wfs_real.zim")"
     echo
     echo "==> zimwriterfs (shim+zimru)"
     hyperfine --warmup 1 --runs 5 --prepare "$SHIM_PREPARE" \
-      "$SHIM_ZIMWRITERFS -w index.html -I $ICON_NAME -l eng -n t -t T -d d -c c -p p $SITE $OUT/wfs_shim.zim"
+      "$(q "$SHIM_ZIMWRITERFS") -w index.html -I $ICON_Q -l eng -n t -t T -d d -c c -p p $SITE_Q $(q "$OUT/wfs_shim.zim")"
     echo
     echo "==> zimwriterfs (zimru native)"
     hyperfine --warmup 1 --runs 5 --prepare "$NATIVE_PREPARE" \
-      "$ZIMRU_ZIMWRITERFS --welcome=index.html --illustration=$ICON_NAME --language=eng --name=t --title=T --description=d --creator=c --publisher=p $SITE $OUT/wfs_native.zim"
+      "$(q "$ZIMRU_ZIMWRITERFS") --welcome=index.html --illustration=$ICON_Q --language=eng --name=t --title=T --description=d --creator=c --publisher=p $SITE_Q $(q "$OUT/wfs_native.zim")"
 
     echo
     echo "## Output validation (real zimcheck on each writer's output)"
     for f in wfs_real.zim wfs_shim.zim wfs_native.zim; do
       if [[ -f "$OUT/$f" ]]; then
         printf "  %-18s " "$f:"
-        $REAL_ZIMCHECK -I "$OUT/$f" 2>&1 | grep -m1 'Status:' || echo "no Status line"
+        "$REAL_ZIMCHECK" -I "$OUT/$f" 2>&1 | grep -m1 'Status:' || echo "no Status line"
       fi
     done
   fi

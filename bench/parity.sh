@@ -12,12 +12,12 @@ OUT="${OUT:-bench/parity-out}"
 OUT_UP="$OUT/upstream"; OUT_US="$OUT/zimru"
 mkdir -p "$OUT_UP" "$OUT_US" || exit 1
 [[ -f "$ZIM" ]] || { echo "zim not found: $ZIM" >&2; exit 1; }
+[[ ${ZIMRU_BUILD:-1} == 0 ]] || cargo build --release --quiet || exit 1
 for dir in "$UPSTREAM_DIR" "$OUR_DIR"; do
     for tool in zimdump zimcheck; do
         [[ -x "$dir/$tool" ]] || { echo "missing executable: $dir/$tool" >&2; exit 1; }
     done
 done
-[[ ${ZIMRU_BUILD:-1} == 0 ]] || cargo build --release --quiet || exit 1
 normalize() {
     sed -E \
         -e 's/(Zimcheck version is) [0-9.]+/\1 X.Y.Z/' \

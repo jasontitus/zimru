@@ -11,29 +11,43 @@
 //!
 //! Options:
 //!   -v, --version              print software version
-//!   -j, --withoutFTIndex       don't build fulltext/title indexes (when
-//!                              omitted, indexes are built via the external
-//!                              `xapianbuilder` helper if it is on $PATH)
+//!   -j, --withoutFTIndex       don't build the fulltext index (title index
+//!                              still built)
+//!   --without-indexes          build neither index (when omitted, indexes are
+//!                              built via the external `xapianbuilder` helper
+//!                              if it is on $PATH)
+//!   --xapianbuilder-path P     override the $PATH lookup of that helper
 //!   -J, --threads <number>     encode worker pool size (default: one per CPU)
 //!   --compression none|zstd|xz choose cluster compression (default zstd)
-//!   --compression-level N      compression level (zstd: 1..=22, xz: 0..=9)
+//!   --compression-level N      compression level (zstd: 0..=22, xz: 0..=9)
 //!   --cluster-size BYTES       cluster size target (default 2MiB)
+//!   --cluster-by STRATEGY      single|mime|extension|path (default single)
 //! ```
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use zimru::writer::{ClusterStrategy, Creator, Item};
-use zimru::{Archive, Compression, Dirent};
+use zimru::{Archive, Compression, Dirent, Entry};
 
 #[path = "_index_helper.rs"]
 mod index_helper;
 use index_helper::IndexHelper;
 
+#[path = "_args.rs"]
+mod args;
+#[path = "_compression_level.rs"]
+mod compression_level;
+#[path = "_namespaces.rs"]
+mod namespaces;
+
 const VERSION: &str = "zimrecreate (zimru) 0.1.0";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let args = match args::utf8_args("zimrecreate") {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
     let mut src: Option<String> = None;
     let mut dst: Option<String> = None;
     let mut compression = Compression::Zstd;
@@ -185,6 +199,14 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    // After the loop: the valid range depends on `--compression`.
+    if let Some(level) = compression_level {
+        if let Err(e) = compression_level::validate(compression, level) {
+            eprintln!("zimrecreate: {e}");
+            return ExitCode::from(2);
+        }
+    }
+
     let (src, dst) = match (src, dst) {
         (Some(s), Some(d)) => (s, d),
         _ => {
@@ -214,7 +236,7 @@ fn main() -> ExitCode {
 
 fn print_help() {
     println!(
-        "\nzimrecreate recreates a ZIM file from an existing ZIM.\n\nUsage: zimrecreate ORIGIN_FILE OUTPUT_FILE [Options]\nOptions:\n\t-v, --version              print software version\n\t-j, --withoutFTIndex       skip the fulltext index (title index still built)\n\t--without-indexes          skip both the fulltext and title indexes\n\t-J, --threads <number>     encode worker pool size (default: one per CPU)\n\t--compression C            one of: none | zstd | xz  (default zstd)\n\t--compression-level N      compression level (zstd: 1..=22, xz: 0..=9)\n\t--cluster-size BYTES       cluster size target (default 2097152)\n"
+        "\nzimrecreate recreates a ZIM file from an existing ZIM.\n\nUsage: zimrecreate ORIGIN_FILE OUTPUT_FILE [Options]\nOptions:\n\t-v, --version              print software version\n\t-j, --withoutFTIndex       skip the fulltext index (title index still built)\n\t--without-indexes          skip both the fulltext and title indexes\n\t-J, --threads <number>     encode worker pool size (default: one per CPU)\n\t--compression C            one of: none | zstd | xz  (default zstd)\n\t--compression-level N      compression level (zstd: 0..=22, xz: 0..=9)\n\t--cluster-size BYTES       cluster size target (default 2097152)\n\t--cluster-by S             how items share clusters: single | mime | extension | path  (default single)\n\t--xapianbuilder-path P     override $PATH lookup of the xapianbuilder helper\n"
     );
 }
 
@@ -232,7 +254,6 @@ fn run(
 ) -> Result<(), zimru::Error> {
     ensure_distinct_output(Path::new(src), Path::new(dst))?;
     let source = Archive::open(src)?;
-    let legacy = !source.header().uses_new_namespaces();
     // Keep all intermediate files beside the destination, but inside a
     // directory exclusively created by this invocation. Only a completed
     // archive is published; failures never truncate the source or destination.
@@ -256,7 +277,7 @@ fn run(
     // Forward the main path (if any).
     if source.has_main_entry() {
         let main = source.main_entry()?.resolve()?;
-        let path = content_path(legacy, main.namespace(), main.path()).ok_or_else(|| {
+        let path = content_path(&source, &main).ok_or_else(|| {
             zimru::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "main entry is outside the content namespace",
@@ -322,93 +343,70 @@ fn run(
     let mut pending: Vec<PendingContent> = Vec::new();
     for entry in source.iter_by_path() {
         let entry = entry?;
-        let ns = entry.namespace();
-        let content = is_content_namespace(legacy, ns);
         let path = entry.path();
         let title = entry.title();
 
-        if !legacy && ns == b'W' && path == "mainPage" {
+        if entry.namespace() == b'M' {
+            if path == "Counter" || path == "Scraper" {
+                continue;
+            }
+            // M-namespace entries are few and tiny; fetch them directly.
+            // One that redirects (an illustration stored as content, say)
+            // becomes an item of its own, as upstream does too. Strip the
+            // special illustration path back into add_illustration where
+            // possible so the output is canonically shaped; everything
+            // else keeps its original mimetype (favicons are binary —
+            // recording them as text/plain would corrupt them for
+            // downstream readers).
+            let item = entry.get_item(true).map_err(|e| {
+                zimru::Error::Io(std::io::Error::other(format!("metadata M/{path}: {e}")))
+            })?;
+            let data = item.bytes()?;
+            if let Some(side) = parse_illustration_path(path) {
+                creator.try_add_illustration(side, data)?;
+            } else if seen_metadata.insert(path.to_string()) {
+                creator.try_add_metadata_with_mimetype(path, item.mimetype(), data)?;
+            }
             continue;
         }
-        if ns == b'X' {
+        // What remains outside the content namespaces (`X/*`, and
+        // `W/mainPage` on modern archives) is regenerated by the writer.
+        let Some(path) = content_path(&source, &entry) else {
             continue;
-        }
-        if ns == b'M' && (path == "Counter" || path == "Scraper") {
-            continue;
-        }
+        };
 
         match entry.dirent() {
             Dirent::Redirect(r) => {
-                if content {
-                    let path = content_path(legacy, ns, path).expect("content namespace");
-                    // Look up the target's path so we can add it via the
-                    // public redirection API.
-                    let target = source.entry_by_url_index(r.redirect_index)?;
-                    // `add_redirection` targets the content namespace —
-                    // a redirect whose target lives elsewhere would be
-                    // rewritten as C/<path>, never resolve, and fail the
-                    // build at finish_writing. Reject rather than lose it.
-                    if let Some(target_path) =
-                        content_path(legacy, target.namespace(), target.path())
-                    {
-                        creator.try_add_redirection(
-                            path.clone(),
-                            title.to_string(),
-                            target_path.clone(),
-                        )?;
-                        // Redirects belong in the title index only when their
-                        // target is a front article (text/html), mirroring the
-                        // content gate above and libzim's FRONT_ARTICLE rule.
-                        // Without this, redirects pointing at assets (tiles,
-                        // fonts, vector chunks) pollute the suggestion index.
-                        let target_is_front = match target.resolve()?.dirent() {
-                            Dirent::Article(a) => ml
-                                .get(a.mimetype)
-                                .is_some_and(|m| m.starts_with("text/html")),
-                            Dirent::Redirect(_) => false,
-                        };
-                        if target_is_front {
-                            indexer.feed_title(&path, title, &target_path);
-                        }
-                    } else {
-                        return Err(zimru::Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "redirect {path} targets an entry outside the content namespace"
-                            ),
-                        )));
-                    }
-                }
-                // Redirects in W/M/X namespaces are rebuilt implicitly by
-                // re-adding the underlying entries.
-            }
-            Dirent::Article(a) => {
-                if content {
-                    pending.push(PendingContent {
-                        cluster: a.cluster,
-                        blob: a.blob,
-                        url_index: entry.index(),
-                    });
-                } else if ns == b'M' {
-                    // M-namespace entries are few and tiny; fetch them
-                    // directly. Strip the special illustration path back
-                    // into add_illustration where possible so the output
-                    // is canonically shaped; everything else keeps its
-                    // original mimetype (illustrations and favicons are
-                    // binary — recording them as text/plain would corrupt
-                    // them for downstream readers).
-                    let mime = ml
-                        .get(a.mimetype)
-                        .unwrap_or("application/octet-stream")
-                        .to_string();
-                    let data = entry.get_item(false)?.bytes()?;
-                    if let Some(side) = parse_illustration_path(path) {
-                        creator.try_add_illustration(side, data)?;
-                    } else if seen_metadata.insert(path.to_string()) {
-                        creator.try_add_metadata_with_mimetype(path, mime, data)?;
-                    }
+                // Look up the target's path so we can add it via the
+                // public redirection API. `add_redirection` targets the
+                // content namespace — a redirect whose target lives
+                // elsewhere would be rewritten as C/<path>, never resolve,
+                // and fail the build at finish_writing. Reject rather than
+                // lose it.
+                let target = source.entry_by_url_index(r.redirect_index)?;
+                let target_path = content_path(&source, &target).ok_or_else(|| {
+                    zimru::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("redirect {path} targets an entry outside the content namespace"),
+                    ))
+                })?;
+                creator.try_add_redirection(
+                    path.clone(),
+                    title.to_string(),
+                    target_path.clone(),
+                )?;
+                // Only redirects to front articles are indexed; those
+                // pointing at assets would pollute the suggestion index.
+                if indexer.is_active() && target.get_item(true)?.mimetype().starts_with("text/html")
+                {
+                    indexer.feed_redirect(&path, title, &target_path);
                 }
             }
+            Dirent::Article(a) => pending.push(PendingContent {
+                cluster: a.cluster,
+                blob: a.blob,
+                url_index: entry.index(),
+            }),
         }
     }
 
@@ -451,7 +449,7 @@ fn run(
                 i += 1;
                 continue;
             };
-            let path = content_path(legacy, entry.namespace(), entry.path())
+            let path = content_path(&source, &entry)
                 .expect("pending entries belong to the content namespace");
             let title = entry.title();
             let mime = ml.get(a.mimetype).unwrap_or("application/octet-stream");
@@ -460,21 +458,7 @@ fn run(
             // owns its body, so threading a borrowed slice through the
             // writer would be a lifetime refactor of Item/Bucket/encode.
             let data = cluster.blob(p.blob)?.to_vec();
-            // Only front articles (text/html) belong in the title /
-            // suggestion index — same gate as fulltext below. libzim
-            // populates its title index solely from FRONT_ARTICLE
-            // entries, judged exactly by this mime test. Feeding every
-            // C-namespace item (map tiles, fonts, sprites, .pbf vector
-            // chunks) instead bloated the title index by ~1000× (e.g.
-            // 822k docs / 130 MB on a Hawaii OSM archive vs libzim's
-            // handful of real place pages).
-            if mime.starts_with("text/html") {
-                indexer.feed_title(&path, title, "");
-                let body = std::str::from_utf8(&data)
-                    .map(std::borrow::Cow::Borrowed)
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&data));
-                indexer.feed_fulltext(&path, title, mime, &body, &language);
-            }
+            indexer.feed_item(&path, title, mime, &data, &language);
             let mut item = Item::new(path, title.to_string(), mime.to_string(), data);
             if keep_raw {
                 item = item.with_compress(false);
@@ -516,25 +500,12 @@ fn read_metadata_string(archive: &Archive, name: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Legacy `Z` held the old Xapian fulltext index (now rebuilt under `X`);
-/// copying it as content would re-pack a useless multi-hundred-MB database.
-fn is_content_namespace(legacy: bool, namespace: u8) -> bool {
-    if legacy {
-        !matches!(namespace, b'M' | b'X' | b'Z')
-    } else {
-        namespace == b'C'
-    }
+/// Where a source entry lives in the output's `C` namespace, or `None` when
+/// it is not user content.
+fn content_path(source: &Archive, entry: &Entry) -> Option<String> {
+    namespaces::is_content(source, entry.namespace()).then(|| namespaces::entry_path(source, entry))
 }
 
-fn content_path(legacy: bool, namespace: u8, path: &str) -> Option<String> {
-    is_content_namespace(legacy, namespace).then(|| {
-        if legacy {
-            format!("{}/{path}", char::from(namespace))
-        } else {
-            path.to_owned()
-        }
-    })
-}
 fn ensure_distinct_output(source: &Path, destination: &Path) -> Result<(), zimru::Error> {
     let source_metadata = std::fs::metadata(source)?;
     let destination_metadata = match std::fs::symlink_metadata(destination) {

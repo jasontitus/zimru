@@ -198,18 +198,14 @@ esac"#,
     assert!(stdout(&out).contains("checker REGRESS"));
 }
 
-#[test]
-fn content_verify_rejects_truncated_manifest() {
-    let sb = Sandbox::new("manifest");
-    let manifest = sb.stub(
-        "zim-manifest",
-        // Two rows for an archive that zimdump says holds three entries.
-        "printf 'a\\tb\\tc\\nd\\te\\tf\\n'; exit 0",
-    );
-    let dump = sb.stub("our/zimdump", "echo 'count-entries: 3'");
-    let recreate = sb.stub("our/zimrecreate", "printf recreated > \"$2\"; exit 0");
-    sb.stub("up/zimrecreate", "printf recreated > \"$2\"; exit 0");
-    let out = Command::new("bash")
+/// Run `content-verify.sh` over stubs: `manifest` is the zim-manifest body,
+/// `entries` the count zimdump reports for every archive.
+fn content_verify(sb: &Sandbox, manifest: &str, entries: u32) -> Output {
+    let manifest = sb.stub("zim-manifest", manifest);
+    let dump = sb.stub("our/zimdump", &format!("echo 'count-entries: {entries}'"));
+    let recreate = sb.stub("our/zimrecreate", "printf recreated > \"$2\"");
+    sb.stub("up/zimrecreate", "printf recreated > \"$2\"");
+    Command::new("bash")
         .arg(repo().join("bench/content-verify.sh"))
         .arg("zim-cache/a.zim")
         .current_dir(&sb.root)
@@ -219,31 +215,52 @@ fn content_verify_rejects_truncated_manifest() {
         .env("ZIMRU_DUMP", &dump)
         .env("ZIMRU_RECREATE", &recreate)
         .output()
-        .unwrap();
-    assert!(!out.status.success());
+        .unwrap()
+}
+
+// The row shapes zim-manifest documents: three columns for a redirect, four
+// for an item.
+const REDIRECT_ROW: &str = "old\\tR\\tnew\\n";
+const ITEM_ROW: &str = "new\\tI\\t3\\t900150983cd24fb0d6963f7d28e17f72\\n";
+
+#[test]
+fn content_verify_accepts_item_and_redirect_rows() {
+    let sb = Sandbox::new("manifest-rows");
+    let out = content_verify(&sb, &format!("printf '{REDIRECT_ROW}{ITEM_ROW}'"), 2);
     let text = stdout(&out);
-    assert!(!text.contains("IDENTICAL"), "{text}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("failed/incomplete source manifest"));
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("verified manifest: 2 entries"), "{text}");
+    assert_eq!(text.matches("IDENTICAL").count(), 2, "{text}");
+}
+
+#[test]
+fn content_verify_rejects_incomplete_manifests() {
+    let missing_row = format!("{REDIRECT_ROW}{ITEM_ROW}");
+    let repeated = format!("{ITEM_ROW}{ITEM_ROW}{REDIRECT_ROW}");
+    let no_digest = format!("{REDIRECT_ROW}{ITEM_ROW}x\\tI\\t3\\n");
+    let short_digest = format!("{REDIRECT_ROW}{ITEM_ROW}x\\tI\\t3\\t9001\\n");
+    let no_target = format!("{REDIRECT_ROW}{ITEM_ROW}x\\tR\\t\\n");
+    let unknown_kind = format!("{REDIRECT_ROW}{ITEM_ROW}x\\tQ\\ty\\n");
+    for rows in [
+        missing_row,
+        repeated,
+        no_digest,
+        short_digest,
+        no_target,
+        unknown_kind,
+    ] {
+        let sb = Sandbox::new("manifest");
+        let out = content_verify(&sb, &format!("printf '{rows}'"), 3);
+        assert!(!out.status.success(), "{rows}");
+        assert!(!stdout(&out).contains("IDENTICAL"), "{rows}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("failed/incomplete source manifest"));
+    }
 }
 
 #[test]
 fn content_verify_accepts_consistent_empty_manifest() {
     let sb = Sandbox::new("manifest-empty");
-    let manifest = sb.stub("zim-manifest", "exit 0");
-    let dump = sb.stub("our/zimdump", "echo 'count-entries: 0'");
-    let recreate = sb.stub("our/zimrecreate", "printf recreated > \"$2\"; exit 0");
-    sb.stub("up/zimrecreate", "printf recreated > \"$2\"; exit 0");
-    let out = Command::new("bash")
-        .arg(repo().join("bench/content-verify.sh"))
-        .arg("zim-cache/a.zim")
-        .current_dir(&sb.root)
-        .env("UPSTREAM_DIR", sb.root.join("up"))
-        .env("OUT", sb.root.join("out"))
-        .env("ZIM_MANIFEST", &manifest)
-        .env("ZIMRU_DUMP", &dump)
-        .env("ZIMRU_RECREATE", &recreate)
-        .output()
-        .unwrap();
+    let out = content_verify(&sb, "exit 0", 0);
     assert!(out.status.success(), "{}", stdout(&out));
     assert!(stdout(&out).contains("verified manifest: 0 entries"));
 }

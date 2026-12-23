@@ -99,6 +99,20 @@ fn unique_tmp(prefix: &str, suffix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}-{}-{ns}{suffix}", std::process::id(),))
 }
 
+/// Macros share one namespace with every header a C caller includes. A new
+/// public constant needs an entry in `cbindgen.toml`.
+#[test]
+fn header_macros_are_prefixed() {
+    let header = std::fs::read_to_string(manifest_dir().join("include/zimru.h")).unwrap();
+    let macros: Vec<&str> = header
+        .lines()
+        .filter_map(|line| line.strip_prefix("#define ")?.split_whitespace().next())
+        .collect();
+    assert!(macros.contains(&"ZIMRU_MAGIC"), "{macros:?}");
+    let bare: Vec<_> = macros.iter().filter(|m| !m.starts_with("ZIMRU_")).collect();
+    assert!(bare.is_empty(), "unprefixed macros: {bare:?}");
+}
+
 /// Compile `src` with `compiler` (extra args injected in front), link
 /// against `libzimru` from `lib_dir`, run the resulting binary on the
 /// ZIM at `zim_path`, and assert exit 0. Tagged label for log output.

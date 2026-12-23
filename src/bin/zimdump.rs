@@ -13,7 +13,8 @@
 //! zimdump --help | --version
 //! ```
 //!
-//! Exit codes match upstream: 0 = ok, 1 = no/multiple matches, 2 = dump error.
+//! Exit codes: 0 = ok, 1 = `show` without `--idx`/`--url`, 2 = any other
+//! error (including no match), 255 = `show` on a redirect.
 //!
 //! `analyze` is a zimru-only subcommand that has no upstream counterpart
 //! (see issue #5). It prints either a per-cluster table (default) or a
@@ -25,7 +26,12 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use zimru::{Archive, Dirent, Entry, Error, NS_ARTICLES_LEGACY};
+use zimru::{Archive, Dirent, Entry, Error, NS_CONTENT_NEW};
+
+#[path = "_args.rs"]
+mod args;
+#[path = "_namespaces.rs"]
+mod namespaces;
 
 const VERSION: &str = "zimdump (zimru) 0.1.0\n+ libzim equivalent: zimru 0.1.0";
 
@@ -33,7 +39,10 @@ fn main() -> ExitCode {
     // Restore normal Unix pipeline termination before starting any workers.
     #[cfg(unix)]
     sigpipe::reset();
-    let args: Vec<String> = std::env::args().collect();
+    let args = match args::utf8_args("zimdump") {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
     let sub = args.get(1).map(String::as_str);
     let res = match sub {
         Some("info") => cmd_info(&args[2..]),
@@ -171,9 +180,8 @@ fn cmd_info(args: &[String]) -> Result<ExitCode, Error> {
     let opts = parse_opts(args)?;
     let arc = open_archive(&opts)?;
     let h = arc.header();
-    // count-entries: only C namespace in modern format (matches upstream behavior).
-    let count = count_in_namespace(&arc, opts.ns.unwrap_or(b'C'))?;
-    println!("count-entries: {count}");
+    let scope = Scope::new(&arc, opts.ns);
+    println!("count-entries: {}", scope.range()?.len());
     println!("uuid: {}", format_uuid(&h.uuid));
     println!("cluster count: {}", h.cluster_count);
     if h.has_checksum() {
@@ -184,7 +192,7 @@ fn cmd_info(args: &[String]) -> Result<ExitCode, Error> {
     if arc.has_main_entry() {
         let main = arc.main_entry()?;
         let resolved = follow_redirect(&main)?;
-        println!("main page: {}", resolved.path());
+        println!("main page: {}", namespaces::entry_path(&arc, &resolved));
     }
     // Favicon: check if M/Illustration_48x48@1 exists
     if arc.entry_by_ns_path(b'M', "Illustration_48x48@1").is_ok() {
@@ -195,8 +203,63 @@ fn cmd_info(args: &[String]) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn count_in_namespace(arc: &Archive, ns: u8) -> Result<u64, Error> {
-    Ok(arc.entry_count_in_namespace(ns)? as u64)
+/// The entries a subcommand works on: one namespace, or all of them.
+struct Scope<'a> {
+    archive: &'a Archive,
+    namespace: Option<u8>,
+}
+
+impl<'a> Scope<'a> {
+    /// Without `--ns`, modern archives are limited to their single content
+    /// namespace (as upstream 3.8.0 does; otherwise `M/Title` and `C/Title`
+    /// would share a name). Legacy content is spread over several, so there
+    /// the default is every namespace, under qualified paths.
+    fn new(archive: &'a Archive, requested: Option<u8>) -> Self {
+        let namespace = match requested {
+            Some(ns) => Some(ns),
+            None if namespaces::is_legacy(archive) => None,
+            None => Some(NS_CONTENT_NEW),
+        };
+        Self { archive, namespace }
+    }
+
+    /// URL-pointer range covered. A namespace is one contiguous run, so
+    /// `--idx` is an offset into this range.
+    fn range(&self) -> Result<std::ops::Range<u32>, Error> {
+        match self.namespace {
+            Some(ns) => self.archive.namespace_range(ns),
+            None => Ok(0..self.archive.entry_count()),
+        }
+    }
+
+    fn entries(&self) -> Box<dyn Iterator<Item = Result<Entry, Error>> + 'a> {
+        match self.namespace {
+            Some(ns) => Box::new(self.archive.by_prefix(ns, "")),
+            None => Box::new(self.archive.iter_by_path()),
+        }
+    }
+
+    fn entry_at(&self, idx: u32) -> Result<Entry, Error> {
+        let range = self.range()?;
+        let global = range
+            .start
+            .checked_add(idx)
+            .filter(|global| range.contains(global))
+            .ok_or(Error::EntryNotFound)?;
+        self.archive.entry_by_url_index(global)
+    }
+
+    /// The `--idx` value of `entry`. An entry outside the scope (reached by
+    /// an `M/Title`-style URL) is numbered within its own namespace.
+    fn index_of(&self, entry: &Entry) -> Result<u32, Error> {
+        let range = self.range()?;
+        let start = if range.contains(&entry.index()) {
+            range.start
+        } else {
+            self.archive.namespace_range(entry.namespace())?.start
+        };
+        Ok(entry.index() - start)
+    }
 }
 
 fn follow_redirect(e: &Entry) -> Result<Entry, Error> {
@@ -217,69 +280,46 @@ fn follow_redirect(e: &Entry) -> Result<Entry, Error> {
 fn cmd_list(args: &[String]) -> Result<ExitCode, Error> {
     let opts = parse_opts(args)?;
     let arc = open_archive(&opts)?;
-    let target_ns = opts.ns.unwrap_or(b'C');
+    let scope = Scope::new(&arc, opts.ns);
 
     if let Some(idx) = opts.idx {
-        let e = entry_by_filtered_index(&arc, target_ns, idx)?;
-        print_list_entry(&e, opts.details, idx);
-        return Ok(ExitCode::SUCCESS);
+        return print_list_entry(&scope, &scope.entry_at(idx)?, opts.details, idx);
     }
     if let Some(url) = &opts.url {
-        let e = arc.entry_by_ns_path(target_ns, url)?;
-        let idx = filtered_index_of(&arc, target_ns, e.index())?;
-        print_list_entry(&e, opts.details, idx);
-        return Ok(ExitCode::SUCCESS);
+        let e = namespaces::lookup(&arc, opts.ns, url)?;
+        return print_list_entry(&scope, &e, opts.details, scope.index_of(&e)?);
     }
-
-    // List entire namespace.
-    let mut local_idx: u32 = 0;
-    for entry in arc.iter_by_path() {
-        let e = entry?;
-        if e.namespace() != target_ns {
-            continue;
-        }
-        print_list_entry(&e, opts.details, local_idx);
-        local_idx += 1;
+    for (idx, entry) in scope.entries().enumerate() {
+        print_list_entry(&scope, &entry?, opts.details, idx as u32)?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn entry_by_filtered_index(arc: &Archive, ns: u8, idx: u32) -> Result<Entry, Error> {
-    // A namespace occupies one contiguous run of the URL-pointer list,
-    // so the idx-th entry of a namespace is just an offset into that
-    // O(log n) range — no linear scan over every dirent.
-    let range = arc.namespace_range(ns)?;
-    let global = range
-        .start
-        .checked_add(idx)
-        .filter(|&g| g < range.end)
-        .ok_or(Error::EntryNotFound)?;
-    arc.entry_by_url_index(global)
-}
-
-fn filtered_index_of(arc: &Archive, ns: u8, target_global: u32) -> Result<u32, Error> {
-    let range = arc.namespace_range(ns)?;
-    if !range.contains(&target_global) {
-        return Err(Error::EntryNotFound);
-    }
-    Ok(target_global - range.start)
-}
-
-fn print_list_entry(e: &Entry, details: bool, local_idx: u32) {
+fn print_list_entry(
+    scope: &Scope,
+    e: &Entry,
+    details: bool,
+    local_idx: u32,
+) -> Result<ExitCode, Error> {
+    let path = namespaces::entry_path(scope.archive, e);
     if !details {
-        println!("{}", e.path());
-        return;
+        println!("{path}");
+        return Ok(ExitCode::SUCCESS);
     }
-    println!("path: {}", e.path());
+    println!("path: {path}");
     println!("* title:          {}", e.title());
     println!("* idx:            {}", local_idx);
     if e.is_redirect() {
         println!("* type:           redirect");
         if let Ok(target) = e.get_redirect_entry() {
-            // Upstream prints redirect index as the target's filtered C-index.
-            // We approximate using the target's global url-index — for content
-            // namespace this is identical when the target is also in C.
-            println!("* redirect index: {}", target.index());
+            // A target outside the scope has no `--idx` here; its archive-wide
+            // index cannot be mistaken for one.
+            let index = if scope.range()?.contains(&target.index()) {
+                scope.index_of(&target)?
+            } else {
+                target.index()
+            };
+            println!("* redirect index: {index}");
         }
     } else if let Ok(item) = e.get_item(false) {
         println!("* type:           item");
@@ -288,55 +328,18 @@ fn print_list_entry(e: &Entry, details: bool, local_idx: u32) {
             println!("* item size:      {sz}");
         }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 // ---------------- subcommand: show ----------------
-
-/// Namespace to look `--url` up in. Upstream documents the default as `A`
-/// (the legacy article namespace) and relies on libzim's compatibility layer
-/// to redirect that to `C` on archives written with the new namespace scheme
-/// — so `zimdump show --url=Foo` works on both generations. Resolving `A`
-/// literally, as we used to, made every `--url` lookup fail on any modern
-/// archive.
-fn effective_url_ns(arc: &Archive, requested: Option<u8>) -> u8 {
-    let ns = requested.unwrap_or(NS_ARTICLES_LEGACY);
-    if ns == NS_ARTICLES_LEGACY && arc.header().uses_new_namespaces() {
-        b'C'
-    } else {
-        ns
-    }
-}
-
-/// Resolve a `--url` value to an entry. The plain path wins; a
-/// `<namespace>/<path>` form (`M/Title`, `C/Foo`) is accepted as a fallback
-/// so callers can address metadata and index entries the same way upstream's
-/// users do. Trying the plain path first keeps a content path that genuinely
-/// begins with a one-character directory (`C/foo.png`) resolving to itself.
-fn lookup_by_url(arc: &Archive, requested_ns: Option<u8>, url: &str) -> Result<Entry, Error> {
-    let ns = effective_url_ns(arc, requested_ns);
-    match arc.entry_by_ns_path(ns, url) {
-        Ok(e) => Ok(e),
-        Err(e) => {
-            if requested_ns.is_none() {
-                let b = url.as_bytes();
-                if b.len() > 2 && b[1] == b'/' && b[0].is_ascii_alphanumeric() {
-                    if let Ok(hit) = arc.entry_by_ns_path(b[0], &url[2..]) {
-                        return Ok(hit);
-                    }
-                }
-            }
-            Err(e)
-        }
-    }
-}
 
 fn cmd_show(args: &[String]) -> Result<ExitCode, Error> {
     let opts = parse_opts(args)?;
     let arc = open_archive(&opts)?;
     let entry = if let Some(idx) = opts.idx {
-        entry_by_filtered_index(&arc, opts.ns.unwrap_or(b'C'), idx)?
+        Scope::new(&arc, opts.ns).entry_at(idx)?
     } else if let Some(url) = &opts.url {
-        lookup_by_url(&arc, opts.ns, url)?
+        namespaces::lookup(&arc, opts.ns, url)?
     } else {
         eprintln!("zimdump: --idx or --url required for `show`");
         return Ok(ExitCode::from(1));
@@ -344,7 +347,10 @@ fn cmd_show(args: &[String]) -> Result<ExitCode, Error> {
     if entry.is_redirect() {
         // Upstream message: "Entry <path> is a redirect." — on *stderr*,
         // with a failing exit status, since `show` produced no content.
-        eprintln!("Entry {} is a redirect.", entry.path());
+        eprintln!(
+            "Entry {} is a redirect.",
+            namespaces::entry_path(&arc, &entry)
+        );
         return Ok(ExitCode::from(255));
     }
     let item = entry.get_item(false)?;
@@ -476,14 +482,21 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
         .dir
         .clone()
         .ok_or_else(|| io_err("dump requires --dir=DIR"))?;
-    // Like `list`/`info`, dump only the content namespace by default on
-    // modern archives (matches upstream zimdump 3.8.0, verified black-box);
-    // otherwise `M/Title` and `C/Title` would flatten onto one path.
-    // Legacy archives spread content over `A`/`I`/`-`, so there the
-    // default stays "every namespace" and `--ns` narrows it.
-    let target_ns = opts
-        .ns
-        .or_else(|| arc.header().uses_new_namespaces().then_some(b'C'));
+    // On legacy archives the namespace is the first directory of the export
+    // (`A/Home`, `I/logo.png`): that keeps links between them working.
+    let scope = Scope::new(&arc, opts.ns);
+    let dump_path = |e: &Entry| {
+        let mut rel = safe_path(&namespaces::entry_path(&arc, e));
+        // `foo` and `foo/` are distinct URLs, common in web crawls, but one
+        // filename. When both exist the latter keeps its slash, which marks
+        // it for `_exceptions/`.
+        if let Some(sibling) = e.path().strip_suffix('/') {
+            if arc.entry_by_ns_path(e.namespace(), sibling).is_ok() {
+                rel.push('/');
+            }
+        }
+        rel
+    };
 
     // Filesystem path collisions are expected in real archives: an
     // entry `Foo` (a file) can coexist with `Foo/bar` (which needs
@@ -496,18 +509,12 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
     // resolved target paths.
     let mut articles: Vec<(u32, u32, String)> = Vec::new();
     let mut redirects: Vec<(String, String)> = Vec::new();
-    for entry in arc.iter_by_path() {
+    for entry in scope.entries() {
         let e = entry?;
-        if let Some(ns) = target_ns {
-            if e.namespace() != ns {
-                continue;
-            }
-        }
         match e.dirent() {
-            Dirent::Article(a) => articles.push((a.cluster, a.blob, safe_path(e.path()))),
+            Dirent::Article(a) => articles.push((a.cluster, a.blob, dump_path(&e))),
             Dirent::Redirect(_) => {
-                let target = e.get_redirect_entry()?;
-                redirects.push((safe_path(e.path()), safe_path(target.path())));
+                redirects.push((dump_path(&e), dump_path(&e.get_redirect_entry()?)));
             }
         }
     }
@@ -613,16 +620,20 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
             _ => groups.push((cluster, vec![(blob, rel, exiled)])),
         }
     }
-    groups
-        .par_iter()
-        .try_for_each(|(cluster_idx, blobs)| -> Result<(), Error> {
-            let cluster = arc.cluster_uncached(*cluster_idx)?;
-            for (blob_idx, rel, exiled) in blobs {
-                let data = cluster.blob(*blob_idx)?;
-                write_with_fallback(rel, *exiled, &|dest| root.write(dest, data));
+    // An unreadable cluster or blob costs only the entries stored in it.
+    groups.par_iter().for_each(|(cluster_idx, blobs)| {
+        let cluster = arc.cluster_uncached(*cluster_idx);
+        for (blob_idx, rel, exiled) in blobs {
+            let data = match &cluster {
+                Ok(cluster) => cluster.blob(*blob_idx).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            match data {
+                Ok(data) => write_with_fallback(rel, *exiled, &|dest| root.write(dest, data)),
+                Err(e) => log_failure(Path::new(rel), &io::Error::other(e)),
             }
-            Ok(())
-        })?;
+        }
+    });
 
     // Pass 3 — redirects retain their single-step semantics. Both symlinks
     // and HTML links are relative to the actual destination of the stub,
@@ -721,12 +732,14 @@ fn plan_dump<'a>(
     let mut exiled = Vec::new();
     let mut destinations = HashSet::new();
     for rel in paths {
-        // A shallow file keeps its name; nested archive entries are exiled.
+        // A shallow file keeps its name; nested archive entries are exiled,
+        // and so is `foo/` when `foo` exists (see `dump_path`).
         let path = Path::new(rel);
-        let mut fallback = path
-            .ancestors()
-            .skip(1)
-            .any(|parent| parent.to_str().is_some_and(|p| natural.contains(p)));
+        let mut fallback = rel.ends_with('/')
+            || path
+                .ancestors()
+                .skip(1)
+                .any(|parent| parent.to_str().is_some_and(|p| natural.contains(p)));
         // Literal entries in the exception namespace can coincide with the
         // actual fallback for a pre-existing filesystem conflict. Determine
         // these routes read-only and freeze them before publication.

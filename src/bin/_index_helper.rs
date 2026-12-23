@@ -221,17 +221,14 @@ impl IndexHelper {
         if !want_fulltext && !want_title {
             return Ok(Self::disabled());
         }
+        // A helper that was asked for by path has to work. One that is merely
+        // absent from $PATH means no indexes.
         let explicit_or_env = explicit_path.is_some()
             || std::env::var_os("XAPIANBUILDER").is_some_and(|v| !v.is_empty());
-        let bin = match resolve_binary(explicit_path) {
+        let bin = match resolve_binary(explicit_path)? {
             Some(p) => p,
             None => {
-                if explicit_or_env {
-                    eprintln!(
-                        "[zimwriterfs] warning: configured xapianbuilder binary not found; \
-                         building ZIM without search indexes."
-                    );
-                } else if verbose {
+                if verbose {
                     eprintln!(
                         "[zimwriterfs] xapianbuilder not found on $PATH; \
                          building ZIM without search indexes. Set \
@@ -300,46 +297,61 @@ impl IndexHelper {
         })
     }
 
-    /// Feed one entry to the title index. Always called for content
-    /// entries (title DB indexes everything in namespace C, regardless
-    /// of mimetype).
-    pub fn feed_title(&mut self, path: &str, title: &str, target_path: &str) {
-        let State::Active { title: Some(t), .. } = &mut self.state else {
-            return;
-        };
-        let buf = encode_title_doc(path, title, target_path);
-        write_raw(t, &buf);
+    /// Whether anything is being indexed, i.e. feeding has an effect.
+    pub fn is_active(&self) -> bool {
+        matches!(self.state, State::Active { .. })
     }
 
-    /// Feed one entry to the fulltext index. Skip non-HTML entries:
-    /// libzim's fulltext indexer only sees `text/html` (everything
-    /// else has `hasIndexData() == false`).
+    /// Feed one content item to both indexes. Only front articles
+    /// (`text/html`) are indexed, titles included: libzim fills its title
+    /// index solely from FRONT_ARTICLE entries. Feeding every item (map
+    /// tiles, fonts, `.pbf` vector chunks) instead bloated the suggestion
+    /// index by ~1000× on asset-heavy archives.
     ///
     /// `title` must be the entry's RAW title, exactly as it will be
     /// stored in the dirent. Since xapianbuilder's 2026-06 writer
     /// improvements the helper does its own normalisation for
     /// fulltext mode — callers must not pre-strip/fold titles (doing
     /// so would make the indexed title diverge from the stored one).
-    pub fn feed_fulltext(
+    ///
+    /// `body` is read as UTF-8 lossily: ill-formed bytes are not valid HTML
+    /// to an HTML parser anyway.
+    pub fn feed_item(
         &mut self,
         path: &str,
         title: &str,
         mimetype: &str,
-        body: &str,
+        body: &[u8],
         language: &str,
     ) {
         if !mimetype.starts_with("text/html") {
             return;
         }
-        let State::Active {
+        self.feed_title(path, title, "");
+        if let State::Active {
             fulltext: Some(fulltext),
             ..
         } = &mut self.state
-        else {
+        {
+            let body = String::from_utf8_lossy(body);
+            let buf = encode_fulltext_doc(path, title, mimetype, &body, language);
+            write_raw(fulltext, &buf);
+        }
+    }
+
+    /// Feed one redirect to the title index. For the same reason as in
+    /// [`IndexHelper::feed_item`], callers pass only redirects that resolve
+    /// to a front article.
+    pub fn feed_redirect(&mut self, path: &str, title: &str, target_path: &str) {
+        self.feed_title(path, title, target_path);
+    }
+
+    fn feed_title(&mut self, path: &str, title: &str, target_path: &str) {
+        let State::Active { title: Some(t), .. } = &mut self.state else {
             return;
         };
-        let buf = encode_fulltext_doc(path, title, mimetype, body, language);
-        write_raw(fulltext, &buf);
+        let buf = encode_title_doc(path, title, target_path);
+        write_raw(t, &buf);
     }
 
     /// Close stdin on both children, wait, and return the produced
@@ -580,25 +592,42 @@ fn spawn_one(
     })
 }
 
-fn resolve_binary(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
+/// Locate the helper: `--xapianbuilder-path`, then `$XAPIANBUILDER`, then
+/// `$PATH`. Only the last may come up empty (`None`); a configured path that is
+/// not a file is an error.
+fn resolve_binary(explicit: Option<&std::path::Path>) -> std::io::Result<Option<PathBuf>> {
+    let configured = |source: &str, path: PathBuf| {
+        if path.is_file() {
+            return Ok(Some(path));
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "{source}: no xapianbuilder at {} (use --without-indexes to build without \
+                 search indexes)",
+                path.display()
+            ),
+        ))
+    };
     if let Some(p) = explicit {
-        return p.is_file().then(|| p.to_path_buf());
+        return configured("--xapianbuilder-path", p.to_path_buf());
     }
     if let Some(env_path) = std::env::var_os("XAPIANBUILDER") {
         if !env_path.is_empty() {
-            let p = PathBuf::from(env_path);
-            return p.is_file().then_some(p);
+            return configured("$XAPIANBUILDER", PathBuf::from(env_path));
         }
     }
     // Fall back to PATH lookup.
-    let path = std::env::var_os("PATH")?;
+    let Some(path) = std::env::var_os("PATH") else {
+        return Ok(None);
+    };
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join("xapianbuilder");
         if candidate.is_file() {
-            return Some(candidate);
+            return Ok(Some(candidate));
         }
     }
-    None
+    Ok(None)
 }
 
 // `wait_with_killing` is a small extension trait for the Child handle

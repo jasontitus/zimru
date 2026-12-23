@@ -2,7 +2,7 @@ use std::ffi::{c_char, c_void, CString};
 use std::sync::Arc;
 
 use crate::cffi::blob::{zimru_blob_t, BLOB_VTABLE};
-use crate::cffi::error::{ffi_catch, ffi_catch_infallible, set_err, zimru_error_t};
+use crate::cffi::error::{ffi_catch, ffi_catch_infallible, null_argument, set_err, zimru_error_t};
 use crate::{Cluster, Item};
 
 /// Opaque item handle. Holds a Rust `Item` plus owned `CString`s for
@@ -181,7 +181,7 @@ pub unsafe extern "C" fn zimru_item_get_data(
 ) -> *mut zimru_blob_t {
     ffi_catch(err, std::ptr::null_mut(), || {
         if it.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return std::ptr::null_mut();
         }
         match (*it).inner.get_data() {
@@ -229,8 +229,15 @@ pub unsafe extern "C" fn zimru_item_read_at(
     err: *mut *mut zimru_error_t,
 ) -> bool {
     ffi_catch(err, false, || {
+        // One call copies in chunks. Resolve the item once, so a compressed
+        // item is decoded once even when its cluster cannot be cached.
+        let mut body = None;
         super::read::copy_read_at(it, offset, dst, len, out_read, err, |it, pos, buf| {
-            it.inner.read_at(pos, buf)
+            let body = match &body {
+                Some(body) => body,
+                None => body.insert(it.inner.body()?),
+            };
+            it.inner.read_body_at(body, pos, buf)
         })
     })
 }
@@ -254,7 +261,7 @@ pub unsafe extern "C" fn zimru_item_blob_view(
 ) -> bool {
     ffi_catch(err, false, || {
         if it.is_null() || out.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return false;
         }
         let (cluster, range) = match (*it).inner.pinned_blob() {
@@ -283,7 +290,7 @@ pub unsafe extern "C" fn zimru_item_warmup(
 ) -> bool {
     ffi_catch(err, false, || {
         if it.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return false;
         }
         match (*it).inner.warmup() {
@@ -313,4 +320,41 @@ pub unsafe extern "C" fn zimru_blob_view_release(view: *mut zimru_blob_view_t) {
             (*view)._pin = std::ptr::null();
         }
     });
+}
+
+#[cfg(all(test, feature = "writer"))]
+mod tests {
+    use super::*;
+    use crate::writer::{Creator, Item as NewItem};
+
+    #[test]
+    fn one_read_decodes_an_uncacheable_cluster_once() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let body: Vec<u8> = (0..400_000u32).map(|i| (i / 7) as u8).collect();
+        let mut creator = Creator::new();
+        creator.set_compression_level(1);
+        creator.add_item(NewItem::text("big", "Big", body.clone()));
+        creator.write_to(file.path()).unwrap();
+
+        let archive = crate::Archive::open(file.path()).unwrap();
+        archive.set_cluster_cache_max_bytes(0);
+        let entry = archive.get_entry_by_path("big").unwrap();
+        let item = ITEM_VTABLE.box_item(entry.get_item(true).unwrap());
+        let misses = archive.cluster_cache_stats().misses;
+        let mut out = vec![0; body.len()];
+        let mut read = 0;
+        unsafe {
+            assert!(zimru_item_read_at(
+                item,
+                100,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut read,
+                std::ptr::null_mut(),
+            ));
+            zimru_item_free(item);
+        }
+        assert_eq!(out[..read], body[100..]);
+        assert_eq!(archive.cluster_cache_stats().misses - misses, 1);
+    }
 }

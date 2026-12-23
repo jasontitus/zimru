@@ -99,8 +99,8 @@ bool zimru_creator_add_item(zimru_creator_t*,
 // dirent URL set to <rest>. This is the surface the shim's fulltext-
 // index emission uses — "X/fulltext/xapian" becomes
 // {ns:'X', url:"fulltext/xapian"} so reader-side xapian_loader.cpp
-// finds it. Duplicate
-// paths surface as a dirent-order failure at write_to time.
+// finds it. A duplicate
+// path returns false with *err set.
 
 bool zimru_creator_add_item_in_namespace(zimru_creator_t*,
                                          uint8_t namespace,
@@ -203,10 +203,10 @@ required." Concretely, in the `finishZimCreation` path:
 4. `zimru_creator_write_to(c, output_path, &err)`. On success, the
    `zimru_creator_t*` is in its consumed state — call
    `zimru_creator_free(c)` and return success.
-5. On any failure, free the creator and propagate the error. The
-   partially-written file at `output_path` should be unlinked by the
-   shim if it exists (zimru's writer doesn't clean up after itself
-   on a mid-write error).
+5. On any failure, free the creator and propagate the error. Do not
+   unlink `output_path`: zimru stages its output in a sibling temporary
+   file, removes that file itself, and leaves a previous archive at
+   `output_path` untouched.
 
 That's the entire change. The `zim::writer::*` headers don't move,
 the `addItem` / `addMetadata` / etc. APIs don't change, and the four

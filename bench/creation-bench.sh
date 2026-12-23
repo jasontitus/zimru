@@ -40,7 +40,11 @@ UP_CHECK="$UPSTREAM_DIR/zimcheck"
 UP_SEARCH="$UPSTREAM_DIR/zimsearch"
 ZIMRU_RECREATE="${ZIMRU_RECREATE:-./target/release/zimrecreate}"
 ZIMRU_DUMP="${ZIMRU_DUMP:-./target/release/zimdump}"
-export XAPIANBUILDER="${XAPIANBUILDER:-../xapianbuilder/target/release/xapianbuilder}"
+# Default to a sibling checkout. zimru rejects a configured path that is missing,
+# so leave the variable alone when there is no build to point at.
+if [[ -z "${XAPIANBUILDER:-}" && -x ../xapianbuilder/target/release/xapianbuilder ]]; then
+    export XAPIANBUILDER=../xapianbuilder/target/release/xapianbuilder
+fi
 # One "pair" is a full ABBA cycle: two runs of each tool. Raising it trades
 # wall-clock for a tighter best-of.
 PAIRS="${PAIRS:-1}"
@@ -56,7 +60,7 @@ for tool in "$UP_CHECK" "$UP_SEARCH" "$ZIMRU_RECREATE" "$ZIMRU_DUMP"; do
     [[ -x "$tool" ]] || { echo "missing executable: $tool" >&2; exit 1; }
 done
 [[ $PAIRS =~ ^[1-9][0-9]*$ ]] || { echo "PAIRS must be positive" >&2; exit 1; }
-[[ -x "$XAPIANBUILDER" ]] || echo "warning: xapianbuilder not executable at $XAPIANBUILDER — zimru will build no index" >&2
+[[ -n "${XAPIANBUILDER:-}" ]] || command -v xapianbuilder >/dev/null || echo "warning: xapianbuilder not found — zimru will build no index" >&2
 
 human() { numfmt --to=iec --suffix=B "$1"; }
 
@@ -144,8 +148,8 @@ index_verdict() {
     local a b
     "$UP_SEARCH" "$src" "$query" > "$out.source-search" 2> "$out.source-search.stderr" || { echo ERROR; return 1; }
     "$UP_SEARCH" "$out" "$query" > "$out.search" 2> "$out.search.stderr" || { echo ERROR; return 1; }
-    a=$(awk -F '\\t' '/^score/ { sub(/^[^\\t]*\\t[^\\t]*\\t/, ""); print; exit }' "$out.source-search")
-    b=$(awk -F '\\t' '/^score/ { sub(/^[^\\t]*\\t[^\\t]*\\t/, ""); print; exit }' "$out.search")
+    a=$(awk -F '\t' '/^score/ { sub(/^[^\t]*\t[^\t]*\t/, ""); print; exit }' "$out.source-search")
+    b=$(awk -F '\t' '/^score/ { sub(/^[^\t]*\t[^\t]*\t/, ""); print; exit }' "$out.search")
     if [[ -z "$a" || -z "$b" ]]; then echo NOHITS; return 1
     elif [[ "$a" == "$b" ]]; then echo OK
     else echo MISMATCH; return 1; fi

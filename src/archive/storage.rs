@@ -268,6 +268,11 @@ impl Storage {
         }
     }
 
+    #[cfg(all(test, feature = "writer"))]
+    pub(super) fn pinned_count(&self) -> usize {
+        self.pinned.iter().filter(|p| p.get().is_some()).count()
+    }
+
     pub(super) fn sequential(&self) {
         match &self.source {
             Source::Positioned(_) => {}

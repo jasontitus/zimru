@@ -92,8 +92,8 @@ echo
 echo "## 5. zimdump info"
 # --shell=none avoids shell-startup variance dominating the sub-5ms zimru run.
 hyperfine --shell=none --warmup 2 --runs 10 --export-markdown bench/results-info.md \
-    -n "zimru zimdump info" "$ZIMRU_DUMP info $ZIM" \
-    -n "upstream zimdump info" "$UP_DUMP info $ZIM"
+    -n "zimru zimdump info" "$ZIMRU_DUMP info $ZIM_Q" \
+    -n "upstream zimdump info" "$UP_DUMP info $ZIM_Q"
 echo
 
 # -------------------------------------------------------------------

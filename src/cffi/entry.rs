@@ -1,6 +1,6 @@
 use std::ffi::{c_char, CString};
 
-use crate::cffi::error::{ffi_catch, ffi_catch_infallible, set_err, zimru_error_t};
+use crate::cffi::error::{ffi_catch, ffi_catch_infallible, null_argument, set_err, zimru_error_t};
 use crate::cffi::item::{zimru_item_t, ITEM_VTABLE};
 use crate::Entry;
 
@@ -105,7 +105,7 @@ pub unsafe extern "C" fn zimru_entry_get_item(
 ) -> *mut zimru_item_t {
     ffi_catch(err, std::ptr::null_mut(), || {
         if e.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return std::ptr::null_mut();
         }
         match (*e).inner.get_item(follow) {
@@ -126,7 +126,7 @@ pub unsafe extern "C" fn zimru_entry_get_redirect_entry(
 ) -> *mut zimru_entry_t {
     ffi_catch(err, std::ptr::null_mut(), || {
         if e.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return std::ptr::null_mut();
         }
         match (*e).inner.get_redirect_entry() {
