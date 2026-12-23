@@ -293,7 +293,7 @@ fn html_redirects_are_relative_to_nested_and_exception_destinations_and_escaped(
     let work = Workspace::new();
     let archive = work.path("input.zim");
     let root = work.path("root");
-    let target = "dest/quo\"te<&'?#%.html";
+    let target = "dest/quo\"te<&'?#%!(*).html";
     Fixture::new(
         &["block", target],
         &[("nested/deep/alias", target), ("block/deep/alias", target)],
@@ -305,7 +305,7 @@ fn html_redirects_are_relative_to_nested_and_exception_destinations_and_escaped(
         ("_exceptions/block%2fdeep%2falias", "../"),
     ] {
         let html = fs::read_to_string(root.join(file)).unwrap();
-        let url = format!("{prefix}dest/quo%22te%3C%26%27%3F%23%25.html");
+        let url = format!("{prefix}dest/quo%22te%3C%26'%3F%23%25!(*).html");
         assert!(html.contains(&format!("content=\"0;url={url}\"")), "{html}");
     }
 }

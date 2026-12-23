@@ -994,11 +994,12 @@ fn relative_target(dest: &std::path::Path, target: &str) -> String {
     "../".repeat(levels) + target
 }
 
-/// Encode filesystem path bytes as a URL, not a query/fragment or scheme.
+/// Encode filesystem path bytes as a URL, not a query/fragment or scheme. The
+/// result may hold `'` and so belongs in a double-quoted attribute.
 fn redirect_url(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+        if byte.is_ascii_alphanumeric() || b"-._~/!'()*".contains(&byte) {
             out.push(char::from(byte));
         } else {
             use std::fmt::Write as _;
