@@ -29,7 +29,14 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use zimru::{Archive, Dirent, Entry, Error};
+use zimru::{Archive, DirectoryRecord, Dirent, Error};
+
+#[path = "_args.rs"]
+mod args;
+#[path = "_html.rs"]
+mod html;
+#[path = "_namespaces.rs"]
+mod namespaces;
 
 const VERSION: &str = "0.1.0";
 
@@ -85,8 +92,6 @@ impl Check {
 struct Opts {
     checks: HashSet<Check>,
     all: bool,
-    details: bool,
-    progress: bool,
     json: bool,
     file: Option<String>,
 }
@@ -95,7 +100,10 @@ fn main() -> ExitCode {
     // Restore normal Unix pipeline termination before starting any workers.
     #[cfg(unix)]
     sigpipe::reset();
-    let args: Vec<String> = std::env::args().collect();
+    let args = match args::utf8_args("zimcheck") {
+        Ok(args) => split_short_flags(args),
+        Err(code) => return code,
+    };
     let mut o = Opts::default();
     let mut i = 1;
     while i < args.len() {
@@ -140,8 +148,9 @@ fn main() -> ExitCode {
             "-L" | "--redirect_loop" => {
                 o.checks.insert(Check::Redirect);
             }
-            "-D" | "--details" => o.details = true,
-            "-B" | "--progress" => o.progress = true,
+            // Findings are always detailed and there is no progress report;
+            // accepted so upstream command lines keep working (see --help).
+            "-D" | "--details" | "-B" | "--progress" => {}
             "-J" | "--json" => o.json = true,
             _ if a.starts_with("-W") || a == "--threads" || a.starts_with("--threads=") => {
                 let raw = if let Some(rest) = a.strip_prefix("--threads=") {
@@ -232,9 +241,30 @@ fn main() -> ExitCode {
     }
 }
 
+/// Expand combined value-less short flags: `-CI` means `-C -I`.
+fn split_short_flags(args: Vec<String>) -> Vec<String> {
+    let combined = |arg: &str| {
+        arg.len() > 2
+            && arg.strip_prefix('-').is_some_and(|flags| {
+                flags
+                    .bytes()
+                    .all(|flag| b"ACI0MFPRUXLDBJHhV".contains(&flag))
+            })
+    };
+    args.into_iter()
+        .flat_map(|arg| {
+            if combined(&arg) {
+                arg[1..].chars().map(|flag| format!("-{flag}")).collect()
+            } else {
+                vec![arg]
+            }
+        })
+        .collect()
+}
+
 fn print_help() {
     println!(
-        "Zimcheck checks the quality of a ZIM file.\n\nUsage:\n  zimcheck [options] [ZIMFILE]\n\nOptions:\n -A --all             run all tests. Default if no flags are given.\n -0 --empty           Empty content\n -C --checksum        Internal CheckSum Test\n -I --integrity       Low-level correctness/integrity checks\n -M --metadata        MetaData Entries\n -F --favicon         Favicon\n -P --main            Main page\n -R --redundant       Redundant data check\n -U --url_internal    URL check - Internal URLs\n -X --url_external    URL check - External URLs\n -D --details         Details of error\n -B --progress        Print progress report\n -J --json            Output in JSON format\n -H --help            Displays Help\n -V --version         Displays software version\n -L --redirect_loop   Checks for the existence of redirect loops\n -W --threads=N       count of threads to utilize (default: all logical CPUs)\n"
+        "Zimcheck checks the quality of a ZIM file.\n\nUsage:\n  zimcheck [options] [ZIMFILE]\n\nOptions:\n -A --all             run all tests. Default if no flags are given.\n -0 --empty           Empty content\n -C --checksum        Internal CheckSum Test\n -I --integrity       Low-level correctness/integrity checks\n -M --metadata        MetaData Entries\n -F --favicon         Favicon\n -P --main            Main page\n -R --redundant       Redundant data check\n -U --url_internal    URL check - Internal URLs\n -X --url_external    URL check - External URLs\n -D --details         accepted for compatibility, no effect (details are always shown)\n -B --progress        accepted for compatibility, no effect\n -J --json            Output in JSON format\n -H --help            Displays Help\n -V --version         Displays software version\n -L --redirect_loop   Checks for the existence of redirect loops\n -W --threads=N       count of threads to utilize (default: all logical CPUs)\n"
     );
 }
 
@@ -274,11 +304,14 @@ enum JsonExtra {
         links: Vec<String>,
         normalized_link: String,
     },
-    /// A link written as an absolute path (`/foo`), which is invalid
-    /// inside a ZIM regardless of whether the target exists.
-    UrlInternalAbsolute {
+    /// A link that is invalid inside a ZIM whether or not its target
+    /// exists: an absolute path (`/foo`), or one leading above the root.
+    UrlInternalInvalid {
         article: String,
         link: String,
+    },
+    Redirect {
+        entry_path: String,
     },
     UrlExternal {
         article: String,
@@ -340,22 +373,32 @@ impl Report {
             text: s.into(),
         });
     }
-    fn add_error<S: Into<String>>(&mut self, _c: Check, s: S) {
+    /// Record a failure in both reports: `text` is the `[ERROR]` line,
+    /// `message` and `extra` the JSON log entry.
+    fn add_error<S: Into<String>>(
+        &mut self,
+        check: Check,
+        text: S,
+        message: String,
+        extra: JsonExtra,
+    ) {
         self.error_count += 1;
         self.lines.push(LogLine {
             bucket: Bucket::Error,
             is_header: true,
-            text: s.into(),
+            text: text.into(),
         });
-    }
-    fn add_read_error(&mut self, check: Check, message: String) {
-        self.add_error(check, message.clone());
         self.entries.push(JsonLog {
             check,
             level: "ERROR",
             message,
-            extra: JsonExtra::Plain,
+            extra,
         });
+    }
+    /// [`Report::add_error`] for failures with nothing to add to the message.
+    fn add_plain_error<S: Into<String>>(&mut self, check: Check, message: S) {
+        let message = message.into();
+        self.add_error(check, message.clone(), message, JsonExtra::Plain);
     }
     fn add_error_body<S: Into<String>>(&mut self, _c: Check, s: S) {
         self.lines.push(LogLine {
@@ -481,7 +524,11 @@ impl Report {
                         println!("      \"normalized_link\" : \"{}\",", esc(normalized_link));
                         println!("      \"path\" : \"{}\"", esc(article));
                     }
-                    JsonExtra::UrlInternalAbsolute { article, link } => {
+                    JsonExtra::Redirect { entry_path } => {
+                        println!("      \"message\" : \"{}\",", esc(&e.message));
+                        println!("      \"entry_path\" : \"{}\"", esc(entry_path));
+                    }
+                    JsonExtra::UrlInternalInvalid { article, link } => {
                         println!("      \"message\" : \"{}\",", esc(&e.message));
                         println!("      \"link\" : \"{}\",", esc(link));
                         println!("      \"path\" : \"{}\"", esc(article));
@@ -529,7 +576,7 @@ fn run_checks(file: &str, arc: &Archive, o: &Opts) -> Report {
     if o.checks.contains(&Check::Integrity) {
         report.add_info("Verifying ZIM-archive structure integrity...".to_string());
         if let Err(e) = check_integrity(arc) {
-            report.add_read_error(
+            report.add_plain_error(
                 Check::Integrity,
                 format!("ZIM file's low level structure is invalid: {e}"),
             );
@@ -545,8 +592,8 @@ fn run_checks(file: &str, arc: &Archive, o: &Opts) -> Report {
         report.add_info("Verifying Internal Checksum...".to_string());
         match arc.check() {
             Ok(true) => {}
-            Ok(false) => report.add_error(Check::Checksum, "Wrong Checksum".to_string()),
-            Err(e) => report.add_error(Check::Checksum, format!("checksum error: {e}")),
+            Ok(false) => report.add_plain_error(Check::Checksum, "Wrong Checksum"),
+            Err(e) => report.add_plain_error(Check::Checksum, format!("checksum error: {e}")),
         }
     }
 
@@ -564,7 +611,7 @@ fn run_checks(file: &str, arc: &Archive, o: &Opts) -> Report {
     }
     // -------- combined per-blob scan --------
     // empty / redundant / internal-url / external-url all need to read every
-    // C-namespace blob; doing them in a single per-cluster parallel pass
+    // content blob; doing them in a single per-cluster parallel pass
     // (rather than four sequential iterations) is the biggest win on -A.
     let need_empty = o.checks.contains(&Check::Empty) || o.checks.contains(&Check::UrlEmpty);
     let need_redundant = o.checks.contains(&Check::Redundant);
@@ -651,35 +698,8 @@ fn check_integrity(arc: &Archive) -> Result<(), Error> {
             }
         }
     }
-    // Validate the graph in linear time without imposing an arbitrary
-    // redirect-depth limit on an otherwise valid chain.
-    let mut visited = vec![0u8; n as usize];
-    for start in 0..n as usize {
-        if visited[start] != 0 {
-            continue;
-        }
-        let mut current = start;
-        loop {
-            if visited[current] == 1 {
-                return Err(Error::RedirectLoop);
-            }
-            if visited[current] == 2 {
-                break;
-            }
-            visited[current] = 1;
-            match redirects[current] {
-                Some(next) => current = next as usize,
-                None => break,
-            }
-        }
-        current = start;
-        while visited[current] == 1 {
-            visited[current] = 2;
-            match redirects[current] {
-                Some(next) => current = next as usize,
-                None => break,
-            }
-        }
+    if walk_redirects(&redirects).contains(&Walk::Loops) {
+        return Err(Error::RedirectLoop);
     }
     // Every cluster, including unreferenced ones, is validated. References
     // are checked in the same pass to decode compressed clusters only once.
@@ -704,6 +724,48 @@ fn check_integrity(arc: &Archive) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    Unvisited,
+    /// On the chain currently being followed.
+    Active,
+    Ends,
+    Loops,
+}
+
+/// Classify every entry of the redirect graph (`None` for non-redirects) by
+/// whether following it terminates. Visits each entry once, so a chain costs
+/// linear time and needs no arbitrary depth limit. Out-of-range targets
+/// count as terminating; callers report those themselves.
+fn walk_redirects(redirects: &[Option<u32>]) -> Vec<Walk> {
+    let next = |index: usize| {
+        redirects[index]
+            .map(|target| target as usize)
+            .filter(|&target| target < redirects.len())
+    };
+    let mut state = vec![Walk::Unvisited; redirects.len()];
+    for start in 0..redirects.len() {
+        let mut current = Some(start);
+        let outcome = loop {
+            let Some(index) = current else {
+                break Walk::Ends;
+            };
+            match state[index] {
+                Walk::Unvisited => state[index] = Walk::Active,
+                Walk::Active => break Walk::Loops,
+                known => break known,
+            }
+            current = next(index);
+        };
+        current = Some(start);
+        while let Some(index) = current.filter(|&index| state[index] == Walk::Active) {
+            state[index] = outcome;
+            current = next(index);
+        }
+    }
+    state
 }
 
 const REQUIRED_METADATA: &[&str] = &[
@@ -772,19 +834,19 @@ fn check_metadata(arc: &Archive, report: &mut Report) {
     let keys: HashSet<String> = arc.get_metadata_keys().into_iter().collect();
     for k in REQUIRED_METADATA {
         if !keys.contains(*k) {
-            report.add_error(Check::Metadata, format!("Missing mandatory metadata: {k}"));
+            let msg = format!("Missing mandatory metadata: {k}");
+            report.add_error(Check::Metadata, msg.clone(), msg, JsonExtra::Metadata);
         }
     }
     if let Ok(counter) = arc.metadata_str("Counter") {
         if !counter_matches(&counter) {
             let msg = format!("Counter doesn't match regex: {COUNTER_REGEX_SRC}");
-            report.add_error(Check::Metadata, format!("Metadata: {msg}"));
-            report.entries.push(JsonLog {
-                check: Check::Metadata,
-                level: "ERROR",
-                message: msg,
-                extra: JsonExtra::Metadata,
-            });
+            report.add_error(
+                Check::Metadata,
+                format!("Metadata: {msg}"),
+                msg,
+                JsonExtra::Metadata,
+            );
         }
     }
 }
@@ -793,25 +855,25 @@ fn check_favicon(arc: &Archive, report: &mut Report) {
     if arc.entry_by_ns_path(b'M', "Illustration_48x48@1").is_err() {
         // legacy favicon paths
         if arc.entry_by_ns_path(b'-', "favicon").is_err() {
-            report.add_error(Check::Favicon, "Favicon not found.".to_string());
+            report.add_plain_error(Check::Favicon, "Favicon not found.");
         }
     }
 }
 
 fn check_main_page(arc: &Archive, report: &mut Report) {
     if !arc.has_main_entry() {
-        report.add_error(Check::MainPage, "Main page not found.".to_string());
+        report.add_plain_error(Check::MainPage, "Main page not found.");
         return;
     }
     let main = match arc.main_entry() {
         Ok(m) => m,
         Err(e) => {
-            report.add_error(Check::MainPage, format!("Main page entry unreadable: {e}"));
+            report.add_plain_error(Check::MainPage, format!("Main page entry unreadable: {e}"));
             return;
         }
     };
     if let Err(e) = main.get_item(true) {
-        report.add_error(
+        report.add_plain_error(
             Check::MainPage,
             format!("Main page resolves to no item: {e}"),
         );
@@ -829,14 +891,14 @@ struct PerEntryFinding {
     /// `(raw link exactly as written in the HTML, normalized target)` for
     /// every in-archive link whose target is missing.
     dangling: Vec<(String, String)>,
-    /// Links written as absolute paths (`/foo`) — invalid inside a ZIM
-    /// whether or not the target resolves.
-    absolute: Vec<String>,
+    /// `(link, reason)` for links that are invalid inside a ZIM whether or
+    /// not the target resolves.
+    invalid: Vec<(String, &'static str)>,
     /// Absolute `http(s)` `src=` URLs (external dependencies).
     external: Vec<String>,
 }
 
-/// One pass over every C-namespace article that runs all of empty / redundant
+/// One pass over every content article that runs all of empty / redundant
 /// / internal-URL / external-URL checks together, parallelizing by cluster.
 ///
 /// Each worker decompresses one cluster (without going through the archive's
@@ -860,11 +922,6 @@ fn scan_content(
     let mime_list = arc.mime_list();
     let mut by_cluster: HashMap<u32, Vec<BlobRef>> = HashMap::new();
     let mut failures = Vec::new();
-    let content_ns = if arc.header().uses_new_namespaces() {
-        b'C'
-    } else {
-        b'A'
-    };
     for (index, entry) in arc.iter_by_path().enumerate() {
         let e = match entry {
             Ok(entry) => entry,
@@ -878,7 +935,7 @@ fn scan_content(
                 continue;
             }
         };
-        if e.is_redirect() || e.namespace() != content_ns {
+        if e.is_redirect() || !namespaces::is_content(arc, e.namespace()) {
             continue;
         }
         // Borrow the dirent (cloning it would copy url + title Strings
@@ -890,7 +947,7 @@ fn scan_content(
         let Some(mime) = mime_list.get(a.mimetype) else {
             failures.push(PerEntryFinding {
                 url_index: e.index(),
-                path: a.url.clone(),
+                path: namespaces::entry_path(arc, &e),
                 read_error: Some(Error::BadMimeIndex(a.mimetype).to_string()),
                 ..Default::default()
             });
@@ -899,7 +956,7 @@ fn scan_content(
         let is_html = mime.starts_with("text/html");
         by_cluster.entry(a.cluster).or_default().push(BlobRef {
             url_index: e.index(),
-            path: a.url.clone(),
+            path: namespaces::entry_path(arc, &e),
             is_html,
             blob: a.blob,
         });
@@ -960,21 +1017,22 @@ fn scan_content(
                     f.md5 = Some(h.finalize().0);
                 }
                 if (do_internal || do_external) && b.is_html {
-                    if let Ok(text) = std::str::from_utf8(bytes) {
-                        for (kind, target) in extract_link_targets(text) {
-                            if !looks_like_url(target) {
-                                continue;
-                            }
-                            if do_external
-                                && kind == "src"
-                                && (target.starts_with("http://") || target.starts_with("https://"))
-                                && !b.path.starts_with('_')
-                            {
-                                f.external.push(target.to_string());
-                            }
-                            if do_internal {
-                                classify_internal_link(arc, &b.path, target, &mut f);
-                            }
+                    // Links are ASCII-delimited, so a page in another encoding
+                    // is still worth scanning.
+                    let text = String::from_utf8_lossy(bytes);
+                    for (kind, target) in extract_link_targets(&text) {
+                        if !looks_like_url(target) {
+                            continue;
+                        }
+                        if do_external
+                            && kind == "src"
+                            && (target.starts_with("http://") || target.starts_with("https://"))
+                            && !b.path.starts_with('_')
+                        {
+                            f.external.push(target.to_string());
+                        }
+                        if do_internal {
+                            classify_internal_link(arc, &b.path, target, &mut f);
                         }
                     }
                 }
@@ -994,31 +1052,33 @@ fn scan_content(
     findings
 }
 
-/// Classify one `href`/`src` value from article `base` as an absolute-path
-/// link, a dangling in-archive link, or fine.
-fn classify_internal_link(arc: &Archive, base: &str, target: &str, f: &mut PerEntryFinding) {
+/// Classify one `href`/`src` value from article `base` as an invalid link,
+/// a dangling in-archive link, or fine. `base` is a qualified path.
+fn classify_internal_link(arc: &Archive, base: &str, link: &str, f: &mut PerEntryFinding) {
+    let target = html::decode_entities(link);
     // Protocol-relative (`//host/x`) and scheme'd (`mailto:`, `data:`, …)
     // links leave the archive; a bare `#frag` stays on the current page.
-    if target.starts_with("//") || target.starts_with('#') || target.is_empty() {
-        return;
-    }
-    if target.contains("://") || has_scheme(target) {
+    if target.starts_with("//") || target.starts_with('#') || has_scheme(&target) {
         return;
     }
     if target.starts_with('/') {
         // Reported regardless of whether the target resolves.
-        f.absolute.push(target.to_string());
+        f.invalid.push((link.to_string(), "an absolute path link"));
         return;
     }
-    let normalized = normalize_link_target(target);
+    let normalized = normalize_link_target(&target);
     let stripped = normalized.strip_prefix("./").unwrap_or(normalized);
     if stripped.is_empty() {
         return;
     }
-    let decoded = percent_decode(stripped);
-    let resolved = resolve_relative(base, &decoded);
-    if arc.entry_by_ns_path(b'C', &resolved).is_err() {
-        f.dangling.push((target.to_string(), resolved));
+    let Some(resolved) = resolve_relative(base, &percent_decode(stripped)) else {
+        f.invalid.push((link.to_string(), "out of bounds"));
+        return;
+    };
+    // Resolves `resolved` as `C/<path>`, or by its namespace prefix on
+    // legacy archives.
+    if arc.get_entry_by_path(&resolved).is_err() {
+        f.dangling.push((link.to_string(), resolved));
     }
 }
 
@@ -1060,34 +1120,32 @@ fn emit_per_entry_findings(
             .into_iter()
             .find(|check| report.checks.contains(check))
             .expect("content check selected");
-            report.add_read_error(check, format!("Cannot read article {}: {error}", f.path));
+            report.add_plain_error(check, format!("Cannot read article {}: {error}", f.path));
             continue;
         }
         if do_empty && f.is_empty {
             let msg = format!("Entry {} is empty", f.path);
-            report.add_error(Check::Empty, format!("Empty Article: {msg}"));
-            report.entries.push(JsonLog {
-                check: Check::Empty,
-                level: "ERROR",
-                message: msg,
-                extra: JsonExtra::Empty {
+            report.add_error(
+                Check::Empty,
+                format!("Empty Article: {msg}"),
+                msg,
+                JsonExtra::Empty {
                     path: f.path.clone(),
                 },
-            });
+            );
         }
         if do_internal {
-            for link in &f.absolute {
-                let msg = format!("{link} is an absolute path link. Article: {}", f.path);
-                report.add_error(Check::UrlInternal, format!("Internal URL: {msg}"));
-                report.entries.push(JsonLog {
-                    check: Check::UrlInternal,
-                    level: "ERROR",
-                    message: msg,
-                    extra: JsonExtra::UrlInternalAbsolute {
+            for (link, reason) in &f.invalid {
+                let msg = format!("{link} is {reason}. Article: {}", f.path);
+                report.add_error(
+                    Check::UrlInternal,
+                    format!("Internal URL: {msg}"),
+                    msg,
+                    JsonExtra::UrlInternalInvalid {
                         article: f.path.clone(),
                         link: link.clone(),
                     },
-                });
+                );
             }
             // Group by normalized target — upstream prints one block per
             // distinct resolved path, listing every raw link that produced
@@ -1113,6 +1171,12 @@ fn emit_per_entry_findings(
                 report.add_error(
                     Check::UrlInternal,
                     format!("Internal URL: Dangling link(s) in article '{}':", f.path),
+                    msg,
+                    JsonExtra::UrlInternal {
+                        article: f.path.clone(),
+                        links: raws.iter().map(|s| s.to_string()).collect(),
+                        normalized_link: resolved.to_string(),
+                    },
                 );
                 for raw in raws {
                     report.add_error_body(
@@ -1121,31 +1185,20 @@ fn emit_per_entry_findings(
                     );
                 }
                 report.add_blank();
-                report.entries.push(JsonLog {
-                    check: Check::UrlInternal,
-                    level: "ERROR",
-                    message: msg,
-                    extra: JsonExtra::UrlInternal {
-                        article: f.path.clone(),
-                        links: raws.iter().map(|s| s.to_string()).collect(),
-                        normalized_link: resolved.to_string(),
-                    },
-                });
             }
         }
         if do_external {
             for url in &f.external {
                 let msg = format!("{url} is an external dependence in article {}", f.path);
-                report.add_error(Check::UrlExternal, format!("External URL: {msg}"));
-                report.entries.push(JsonLog {
-                    check: Check::UrlExternal,
-                    level: "ERROR",
-                    message: msg,
-                    extra: JsonExtra::UrlExternal {
+                report.add_error(
+                    Check::UrlExternal,
+                    format!("External URL: {msg}"),
+                    msg,
+                    JsonExtra::UrlExternal {
                         article: f.path.clone(),
                         url: url.clone(),
                     },
-                });
+                );
             }
         }
     }
@@ -1185,34 +1238,58 @@ fn emit_redundant(findings: &[PerEntryFinding], report: &mut Report) {
 }
 
 fn check_redirect_loops(arc: &Archive, report: &mut Report) {
-    for entry in arc.iter_by_path() {
-        let Ok(e) = entry else { continue };
-        if !e.is_redirect() {
+    let n = arc.entry_count();
+    let mut redirects = Vec::with_capacity(n as usize);
+    for (index, entry) in arc.iter_by_path().enumerate() {
+        redirects.push(match entry {
+            Ok(entry) => match entry.dirent() {
+                Dirent::Redirect(redirect) => Some(redirect.redirect_index),
+                Dirent::Article(_) => None,
+            },
+            // Old archives may hold deleted-entry markers; those are not
+            // redirects. Anything else unreadable might be one.
+            Err(error) => {
+                let record = arc.directory_record(index as u32);
+                if !matches!(record, Ok(DirectoryRecord::Retired { .. })) {
+                    report.add_plain_error(
+                        Check::Redirect,
+                        format!("Cannot read directory entry {index}: {error}"),
+                    );
+                }
+                None
+            }
+        });
+    }
+    let states = walk_redirects(&redirects);
+    for (index, (target, state)) in redirects.iter().zip(states).enumerate() {
+        let Some(target) = target else { continue };
+        let problem = if *target >= n {
+            format!("Redirect to missing entry {target} at")
+        } else if state == Walk::Loops {
+            "Redirect loop at".to_string()
+        } else {
             continue;
-        }
-        if let Err(Error::RedirectLoop) = follow_loop(&e) {
-            report.add_error(Check::Redirect, format!("Redirect loop at: {}", e.path()));
-        }
+        };
+        let path = arc
+            .entry_by_url_index(index as u32)
+            .map(|entry| namespaces::entry_path(arc, &entry))
+            .unwrap_or_else(|_| format!("directory entry {index}"));
+        let msg = format!("{problem}: {path}");
+        report.add_error(
+            Check::Redirect,
+            msg.clone(),
+            msg,
+            JsonExtra::Redirect { entry_path: path },
+        );
     }
-}
-
-fn follow_loop(e: &Entry) -> Result<Entry, Error> {
-    let mut cur = e.clone();
-    let mut seen = HashSet::new();
-    while cur.is_redirect() {
-        if !seen.insert(cur.index()) {
-            return Err(Error::RedirectLoop);
-        }
-        cur = cur.get_redirect_entry()?;
-    }
-    Ok(cur)
 }
 
 /// True if the candidate string looks like a sane URL/path.
 ///
 /// Now that extraction is tag-aware this only has to reject values that
-/// cannot be a link at all — markup characters and control whitespace that a
-/// well-formed attribute value never contains, plus absurd lengths.
+/// cannot be a link at all — tag delimiters and control whitespace that no
+/// sane URL contains, plus absurd lengths. Quotes are fine: `./Bob's` is an
+/// ordinary article link.
 ///
 /// It deliberately does *not* restrict the first character. A whitelist of
 /// leading bytes threw away every percent-encoded link — `href="%D0%90…"` is
@@ -1224,7 +1301,7 @@ fn looks_like_url(s: &str) -> bool {
         return false;
     }
     !s.bytes()
-        .any(|b| matches!(b, b'<' | b'>' | b'\n' | b'\r' | b'\t' | b'"' | b'\''))
+        .any(|b| matches!(b, b'<' | b'>' | b'\n' | b'\r' | b'\t'))
 }
 
 /// True when the URL begins with a `scheme:` prefix (RFC 3986 ALPHA *( ALPHA
@@ -1250,10 +1327,9 @@ fn has_scheme(s: &str) -> bool {
 /// Pull `href`/`src` attribute values out of an HTML blob, in document
 /// order.
 ///
-/// The scan is tag-aware: it walks the document once, tracks whether the
-/// cursor is inside a `<…>` tag (honouring quoted attribute values, which may
-/// legally contain `>`), skips `<!-- … -->` comments, and only looks for
-/// attributes while inside a tag.
+/// The scan is tag-aware: it reads attributes only inside a `<name …>` tag
+/// (honouring quoted values, which may legally contain `>`), and skips
+/// comments and the raw text of `<script>` and `<style>`.
 ///
 /// That structure is what keeps escaped markup out of the results. Wikipedia
 /// articles routinely *display* markup as text — `&lt;a href="./Foo"` inside a
@@ -1263,85 +1339,80 @@ fn has_scheme(s: &str) -> bool {
 /// not report.
 fn extract_link_targets(html: &str) -> Vec<(&'static str, &str)> {
     let mut out = Vec::new();
-    let bytes = html.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    while i < n {
-        // ---- text: skip to the next tag open ----
-        let Some(rel) = html[i..].find('<') else {
-            break;
-        };
-        i += rel + 1;
-        if html[i..].starts_with("!--") {
-            match html[i..].find("-->") {
-                Some(e) => i += e + 3,
-                None => break,
-            }
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            let Some(end) = comment.find("-->") else {
+                break;
+            };
+            rest = &comment[end + 3..];
             continue;
         }
-        // ---- inside a tag: scan attributes until the unquoted `>` ----
-        let mut prev_is_sep = true; // just after `<`
-        while i < n {
-            let b = bytes[i];
-            if b == b'>' {
-                i += 1;
-                break;
-            }
-            if b == b'"' || b == b'\'' {
-                // Attribute value we are not interested in: skip it whole so
-                // a `>` or an `href=` inside it can't confuse the scan.
-                let q = b;
-                i += 1;
-                match html[i..].find(q as char) {
-                    Some(e) => i += e + 1,
-                    None => {
-                        i = n;
-                        break;
-                    }
-                }
-                prev_is_sep = true;
-                continue;
-            }
-            let mut matched = false;
-            if prev_is_sep {
-                for (kind, attr) in [("href", "href="), ("src", "src=")] {
-                    if html[i..].starts_with(attr) {
-                        let rest = &html[i + attr.len()..];
-                        let (val, consumed) = match rest.as_bytes().first() {
-                            Some(&q @ (b'"' | b'\'')) => match rest[1..].find(q as char) {
-                                Some(e) => (&rest[1..1 + e], 1 + e + 1),
-                                None => break,
-                            },
-                            _ => {
-                                let e = rest
-                                    .find(|c: char| c.is_whitespace() || c == '>')
-                                    .unwrap_or(rest.len());
-                                (&rest[..e], e)
-                            }
-                        };
-                        out.push((kind, val));
-                        i += attr.len() + consumed;
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if matched {
-                // Re-dispatch on the byte after the value instead of
-                // consuming it: it may be the tag's closing `>` (as in
-                // `<a href="x">`), and swallowing that would leave the scan
-                // "inside a tag" across the element's text content — the
-                // exact state in which escaped markup gets mistaken for
-                // real attributes.
-                prev_is_sep = false;
-                continue;
-            }
-            let b = bytes[i];
-            prev_is_sep = b.is_ascii_whitespace() || b == b'/';
-            i += 1;
+        if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue; // text such as `a < b`, an end tag or a doctype
+        }
+        let (tag, tail) = split_at_any(rest, NAME_END);
+        rest = scan_attributes(tail, &mut out);
+        let raw_text_end = if tag.eq_ignore_ascii_case("script") {
+            "</script"
+        } else if tag.eq_ignore_ascii_case("style") {
+            "</style"
+        } else {
+            continue;
+        };
+        match html::find_ascii_ci(rest.as_bytes(), raw_text_end.as_bytes()) {
+            Some(end) => rest = &rest[end..],
+            None => break,
         }
     }
     out
+}
+
+/// Collect the `href`/`src` values of the tag whose attributes start at
+/// `rest`, and return what follows the tag's closing `>`.
+fn scan_attributes<'a>(mut rest: &'a str, out: &mut Vec<(&'static str, &'a str)>) -> &'a str {
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+        if rest.is_empty() {
+            return rest;
+        }
+        if let Some(tail) = rest.strip_prefix('>') {
+            return tail;
+        }
+        // A leading `=` belongs to the (malformed) name, which also
+        // guarantees progress.
+        let first = rest.chars().next().map_or(0, char::len_utf8);
+        let (tail_of_name, _) = split_at_any(&rest[first..], NAME_END);
+        let (name, tail) = rest.split_at(first + tail_of_name.len());
+        rest = tail;
+        let Some(tail) = rest.trim_ascii_start().strip_prefix('=') else {
+            continue;
+        };
+        let tail = tail.trim_ascii_start();
+        let value;
+        if let Some(quote) = tail.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            let Some((quoted, after)) = tail[1..].split_once(quote) else {
+                return ""; // unterminated: the rest of the page is the value
+            };
+            (value, rest) = (quoted, after);
+        } else {
+            (value, rest) = split_at_any(tail, VALUE_END);
+        }
+        for kind in ["href", "src"] {
+            if name.eq_ignore_ascii_case(kind) {
+                out.push((kind, value));
+            }
+        }
+    }
+}
+
+/// What ends a tag or attribute name, and an unquoted attribute value.
+const NAME_END: &[char] = &[' ', '\t', '\n', '\x0c', '\r', '/', '>', '='];
+const VALUE_END: &[char] = &[' ', '\t', '\n', '\x0c', '\r', '>'];
+
+fn split_at_any<'a>(text: &'a str, delimiters: &[char]) -> (&'a str, &'a str) {
+    text.split_at(text.find(delimiters).unwrap_or(text.len()))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1364,9 +1435,12 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn resolve_relative(base: &str, target: &str) -> String {
+/// Resolve `target` against the article path `base`; `None` when it leads
+/// above the archive root. A trailing slash is significant: `dir/` and `dir`
+/// are different entries.
+fn resolve_relative(base: &str, target: &str) -> Option<String> {
     if target.starts_with('/') {
-        return target.trim_start_matches('/').to_string();
+        return Some(target.trim_start_matches('/').to_string());
     }
     let mut parts: Vec<&str> = base.split('/').collect();
     parts.pop(); // drop file
@@ -1374,12 +1448,16 @@ fn resolve_relative(base: &str, target: &str) -> String {
         match seg {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                parts.pop()?;
             }
             other => parts.push(other),
         }
     }
-    parts.join("/")
+    let mut resolved = parts.join("/");
+    if target.ends_with('/') && !resolved.is_empty() {
+        resolved.push('/');
+    }
+    Some(resolved)
 }
 
 fn format_uuid(u: &[u8; 16]) -> String {

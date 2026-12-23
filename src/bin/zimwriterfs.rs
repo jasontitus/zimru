@@ -5,7 +5,7 @@
 //! page comes from `--welcome`, the illustration from `--illustration`,
 //! and standard metadata (Title, Description, Creator, Publisher,
 //! Language, Name, …) from individual flags. Mimetype is inferred from
-//! the file extension.
+//! the file extension, or from the content when that is not a known one.
 //!
 //! Usage matches upstream:
 //!   zimwriterfs --welcome=index.html --illustration=icon48.png \
@@ -13,7 +13,7 @@
 //!               --creator=Me --publisher=Kiwix --name=myzim \
 //!               HTML_DIR OUT.zim
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -29,7 +29,15 @@ use gzip_html::inflate_gzip;
 mod index_helper;
 use index_helper::IndexHelper;
 
+#[path = "_args.rs"]
+mod args;
+#[path = "_compression_level.rs"]
+mod compression_level;
+#[path = "_html.rs"]
+mod html;
+
 const VERSION: &str = "zimwriterfs (zimru) 0.1.0";
+const COMPRESSION: Compression = Compression::Zstd;
 
 #[derive(Default, Debug)]
 struct Opts {
@@ -66,10 +74,10 @@ struct Opts {
     /// Cluster routing strategy: "single" (default), "mime",
     /// "extension", or "path".
     cluster_by: Option<zimru::writer::ClusterStrategy>,
-    /// Soft cap on parallel-batch in-flight bytes (MiB). Zero (the
-    /// default) means "saturate cores", trading higher peak RSS
-    /// for higher CPU utilisation. Non-zero forces an early drain
-    /// so the parallel-batch buffer stays under the cap.
+    /// Soft cap (MiB) on the bytes queued for compression, and separately
+    /// on the input files read ahead in one batch. Zero (the default)
+    /// means "saturate cores", trading higher peak RSS for higher CPU
+    /// utilisation. A single larger file is still processed whole.
     max_memory_mb: Option<usize>,
 
     html_dir: Option<PathBuf>,
@@ -77,7 +85,10 @@ struct Opts {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let args = match args::utf8_args("zimwriterfs") {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
     let mut o = Opts::default();
     let mut i = 1;
     let mut positional = Vec::<String>::new();
@@ -170,13 +181,15 @@ fn main() -> ExitCode {
                     Ok(val) => val,
                     Err(code) => return code,
                 };
-                match raw.parse::<i32>() {
-                    Ok(lvl) => o.compression_level = Some(lvl),
-                    Err(_) => {
-                        eprintln!("zimwriterfs: `{flag}` requires an integer; got `{raw}`");
-                        return ExitCode::from(2);
-                    }
+                let Ok(level) = raw.parse::<i32>() else {
+                    eprintln!("zimwriterfs: `{flag}` requires an integer; got `{raw}`");
+                    return ExitCode::from(2);
+                };
+                if let Err(e) = compression_level::validate(COMPRESSION, level) {
+                    eprintln!("zimwriterfs: {e}");
+                    return ExitCode::from(2);
                 }
+                o.compression_level = Some(level);
             }
             ("-J", v) | ("--threads", v) => {
                 let raw = match next_val(v, &mut i) {
@@ -320,7 +333,7 @@ fn split_flag(a: &str) -> (&str, Option<&str>) {
 
 fn print_help() {
     println!(
-        "Usage: zimwriterfs [mandatory arguments] [optional arguments] HTML_DIR ZIM_FILE\n\nMandatory:\n  -w/--welcome PATH      main HTML page (relative to HTML_DIR)\n  -I/--illustration PATH 48×48 PNG illustration (relative)\n  -l/--language LANG     ISO639-3 language code (e.g. eng)\n  -n/--name NAME         version-independent identifier\n  -t/--title TITLE       ZIM title\n  -d/--description TEXT  short description\n  -c/--creator AUTHOR    content creator\n  -p/--publisher PUB     ZIM creator/publisher\n\nOptional:\n  -L/--longDescription TEXT\n  -m/--clusterSize KB    cluster size in KiB (default 2048)\n  --compression-level N  compression level (zstd: 1..=22, xz: 0..=9)\n  -J/--threads N         rayon thread-pool size (default num_cpus)\n  -x/--inflateHtml       gunzip *.html files before packing\n  -j/--withoutFTIndex    don't build the fulltext index (title index still built)\n  --without-indexes      don't build the fulltext or title index\n  --xapianbuilder-path P override $PATH lookup of xapianbuilder helper\n  -r/--redirects PATH    TSV file: url\\ttitle\\ttarget_url\n  -a/--tags TAGS         semicolon-separated tags\n  -e/--source URL        source URL\n  -o/--flavour NAME      content flavour\n  -s/--scraper NAME      scraper tool name+version\n  --skip-libmagic-check  ignore libmagic; use file-extension mime detection (default in zimru)\n  -v/--verbose           print processing details\n  -V/--version           print version\n"
+        "Usage: zimwriterfs [mandatory arguments] [optional arguments] HTML_DIR ZIM_FILE\n\nMandatory:\n  -w/--welcome PATH      main HTML page (relative to HTML_DIR)\n  -I/--illustration PATH 48×48 PNG illustration (relative)\n  -l/--language LANG     ISO639-3 language code (e.g. eng)\n  -n/--name NAME         version-independent identifier\n  -t/--title TITLE       ZIM title\n  -d/--description TEXT  short description\n  -c/--creator AUTHOR    content creator\n  -p/--publisher PUB     ZIM creator/publisher\n\nOptional:\n  -L/--longDescription TEXT\n  -m/--clusterSize KB    cluster size in KiB (default 2048)\n  --compression-level N  zstd compression level (1..=22)\n  -J/--threads N         rayon thread-pool size (default num_cpus)\n  --cluster-by STRATEGY  how items share clusters: single|mime|extension|path (default single)\n  --max-memory MB        soft cap on queued input and on compression backlog, in MiB (default 0: no cap)\n  -x/--inflateHtml       gunzip *.html files before packing\n  -j/--withoutFTIndex    don't build the fulltext index (title index still built)\n  --without-indexes      don't build the fulltext or title index\n  --xapianbuilder-path P override $PATH lookup of xapianbuilder helper\n  -r/--redirects PATH    TSV file: url\\ttitle\\ttarget_url\n  -a/--tags TAGS         semicolon-separated tags\n  -e/--source URL        source URL\n  -o/--flavour NAME      content flavour\n  -s/--scraper NAME      scraper tool name+version\n  --skip-libmagic-check  ignore libmagic; use file-extension mime detection (default in zimru)\n  -v/--verbose           print processing details\n  -V/--version           print version\n"
     );
 }
 
@@ -359,7 +372,7 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
     let staged_zim = index_tmp.join("archive.zim");
 
     let mut creator = Creator::new();
-    creator.set_compression(Compression::Zstd);
+    creator.set_compression(COMPRESSION);
     if let Some(level) = o.compression_level {
         creator.set_compression_level(level);
     }
@@ -372,7 +385,18 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
     if let Some(s) = o.cluster_by {
         creator.set_cluster_strategy(s);
     }
-    creator.try_set_main_path(o.welcome.as_deref().unwrap())?;
+    let welcome = o.welcome.as_deref().unwrap();
+    let main_path =
+        normalize_within(html_dir, &html_dir.join(welcome)).unwrap_or_else(|| welcome.to_owned());
+    // Fail before packing anything, not when the finished archive turns out
+    // to have no main page. A redirects file may still define the page.
+    if o.redirects_file.is_none() && !html_dir.join(&main_path).is_file() {
+        return Err(zimru::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("--welcome {welcome}: no such file in HTML_DIR"),
+        )));
+    }
+    creator.try_set_main_path(&main_path)?;
 
     // Switch to streaming mode now so each subsequent add_item /
     // add_metadata / add_illustration call bin-packs into the
@@ -461,14 +485,22 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
     // Bumped from 64 to 256: more files queued in flight per
     // rayon batch keeps the disk queue deeper, capturing some of
     // io_uring's submission-batching win on spinning rust + NVMe
-    // alike. The peak in-batch memory is `READ_BATCH × avg_size`,
-    // a few tens of MB on typical inputs — well under the
-    // parallel-batch encode buffer.
+    // alike.
     const READ_BATCH: usize = 256;
+    // A batch is held in memory whole. That is a few tens of MB on typical
+    // inputs, but 256 files just below the streaming threshold would be
+    // 1 GiB, so bound the bytes as well.
+    const READ_BATCH_BYTES: u64 = 256 * 1024 * 1024;
+    let read_batch_bytes = match o.max_memory_mb {
+        None | Some(0) => READ_BATCH_BYTES,
+        Some(mb) => (mb as u64)
+            .saturating_mul(1024 * 1024)
+            .min(READ_BATCH_BYTES),
+    };
     let mut count = 0usize;
 
     // Resolve MIME before choosing full HTML processing versus media streaming.
-    // Extensionless files below STREAMING_THRESHOLD_BIN defer content sniffing
+    // Files without a known extension below STREAMING_THRESHOLD_BIN defer content sniffing
     // to the parallel Rayon `fs::read` batch so they are opened once instead of twice.
     struct PrepEntry {
         path: PathBuf,
@@ -478,20 +510,19 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
         mime: Option<String>,
     }
     let (entries, symlinks) = walk_dir(html_dir)?;
-    let prepped: Vec<PrepEntry> = entries
+    let mut prepped: Vec<PrepEntry> = entries
         .into_iter()
         .map(|p| {
             let rel = p.strip_prefix(html_dir).unwrap();
+            let rel = rel.to_str().expect("walk_dir yields UTF-8 names");
             let rel_str = if cfg!(windows) {
-                rel.to_string_lossy().replace('\\', "/")
+                rel.replace('\\', "/")
             } else {
-                rel.to_string_lossy().into_owned()
+                rel.to_owned()
             };
             let size = p.metadata()?.len();
-            let (mime, is_html) = if p.extension().is_some() {
-                let m = mime_for_path(&p);
-                let html = m.starts_with("text/html");
-                (Some(m), html)
+            let (mime, is_html) = if let Some(m) = mime_for_path(&p) {
+                (Some(m.to_string()), m.starts_with("text/html"))
             } else if size >= STREAMING_THRESHOLD_BIN {
                 let mut f = fs::File::open(&p)?;
                 let mut head = [0u8; 1024];
@@ -567,10 +598,6 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
                 creator.chunked_item_chunk(&buf[..n])?;
             }
             creator.end_chunked_item()?;
-            // Title indexer sees every C-namespace entry regardless
-            // of mimetype. Big non-HTML files (images, audio, …) get
-            // a title-only entry — same behaviour as libzim.
-            indexer.feed_title(&e.rel_str, &e.rel_str, "");
             count += 1;
             idx += 1;
             if o.verbose && count.is_multiple_of(100) {
@@ -583,10 +610,15 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
         // the next big file or end-of-list). Keep the batch all
         // either small-or-HTML so they share the parallel-read fate.
         let batch_start = idx;
+        let mut batch_bytes = 0u64;
         while idx < prepped.len()
             && (idx - batch_start) < READ_BATCH
             && (needs_full_read(&prepped[idx]) || prepped[idx].size < STREAMING_THRESHOLD_BIN)
         {
+            batch_bytes = batch_bytes.saturating_add(prepped[idx].size);
+            if idx > batch_start && batch_bytes > read_batch_bytes {
+                break;
+            }
             idx += 1;
         }
         let batch = &prepped[batch_start..idx];
@@ -637,27 +669,19 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
 
         // Push to creator in walk-order so bin-packing stays
         // deterministic.
-        for it in items {
-            // Feed both indexers BEFORE the content moves into the
-            // creator (after which we no longer borrow it). The
-            // title DB sees every entry; the fulltext DB only HTML
-            // (the helper filters by mimetype internally). The
-            // body is treated as UTF-8 lossily — non-UTF-8
-            // payloads are not valid HTML to libzim's parser
-            // anyway, so dropping ill-formed bytes here is
-            // strictly safer than feeding them through.
-            indexer.feed_title(&it.rel_str, &it.title, "");
-            if it.mime.starts_with("text/html") {
-                let body = std::str::from_utf8(&it.content)
-                    .map(std::borrow::Cow::Borrowed)
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&it.content));
-                indexer.feed_fulltext(&it.rel_str, &it.title, &it.mime, &body, &language);
-            }
+        for (it, entry) in items.into_iter().zip(&mut prepped[batch_start..idx]) {
+            // Sniffing may just have settled this; redirects need it below.
+            entry.is_html = it.mime.starts_with("text/html");
+            // Feed the indexers BEFORE the content moves into the
+            // creator (after which we no longer borrow it).
+            indexer.feed_item(&it.rel_str, &it.title, &it.mime, &it.content, &language);
             let mut item = Item::new(it.rel_str, it.title, it.mime, it.content);
             if !should_compress(&item.mimetype) {
                 item = item.with_compress(false);
             }
-            creator.try_add_item(item)?;
+            creator.try_add_item(item).map_err(|e| {
+                zimru::Error::Io(std::io::Error::other(format!("{}: {e}", entry.rel_str)))
+            })?;
             count += 1;
             if o.verbose && count.is_multiple_of(100) {
                 eprintln!("[zimwriterfs] {count} items");
@@ -667,19 +691,18 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
 
     // Resolve the entire graph first. Merely being a discovered symlink does
     // not make a target valid: every chain must terminate at an ingested file.
-    let redirects = resolve_symlinks(
+    let mut redirects: Vec<Redirect> = resolve_symlinks(
         html_dir,
         &symlinks,
         prepped.iter().map(|e| e.rel_str.as_str()),
-    );
-    for (rel, target) in redirects {
-        creator.try_add_redirection(rel.clone(), rel.clone(), target.clone())?;
-        indexer.feed_title(&rel, &rel, &target);
-        count += 1;
-    }
-
-    // Drop the prepped list now that we're done with it.
-    drop(prepped);
+    )
+    .into_iter()
+    .map(|(path, target)| Redirect {
+        title: path.clone(),
+        path,
+        target,
+    })
+    .collect();
 
     // Optional redirects file (TSV: url \t title \t target_url).
     if let Some(rfile) = &o.redirects_file {
@@ -688,17 +711,34 @@ fn run(o: &Opts) -> Result<(), zimru::Error> {
             if line.trim().is_empty() || line.starts_with('#') {
                 continue;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 3 {
+            let [path, title, target, ..] = line.split('\t').collect::<Vec<_>>()[..] else {
                 eprintln!("zimwriterfs: redirect file line {} malformed (need 3 tab-separated fields): {line}", lineno + 1);
                 continue;
-            }
-            creator.try_add_redirection(parts[0], parts[1], parts[2])?;
-            // Redirects also go in the title index, with their
-            // target stored in value slot 1.
-            indexer.feed_title(parts[0], parts[1], parts[2]);
+            };
+            redirects.push(Redirect {
+                path: path.to_owned(),
+                title: title.to_owned(),
+                target: target.to_owned(),
+            });
         }
     }
+    for r in &redirects {
+        creator.try_add_redirection(r.path.as_str(), r.title.as_str(), r.target.as_str())?;
+        count += 1;
+    }
+    if indexer.is_active() {
+        let front: HashSet<&str> = prepped
+            .iter()
+            .filter(|e| e.is_html)
+            .map(|e| e.rel_str.as_str())
+            .collect();
+        for r in redirects_to(&redirects, &front) {
+            indexer.feed_redirect(&r.path, &r.title, &r.target);
+        }
+    }
+
+    // Done with the input list.
+    drop(prepped);
 
     // Drain xapianbuilder children, ingest their output blobs, and
     // attach them to the ZIM as `X/fulltext/xapian` and
@@ -748,11 +788,13 @@ fn validate_regular_destination(path: &Path) -> Result<(), zimru::Error> {
     }
 }
 
-/// Recursively yield every file under `dir`. Skips dotfiles (matches upstream).
 /// Recursively yield `(regular_files, symlinks)` under `dir`. Skips
 /// dotfiles (matches upstream). Symlinks are reported separately so
 /// the caller can turn them into redirect entries instead of either
 /// silently dropping them or duplicating the target's content.
+///
+/// ZIM paths are UTF-8, so a name that is not cannot be packed as is, and
+/// renaming it would break the links to it: that is an error.
 fn walk_dir(dir: &Path) -> std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut out = Vec::new();
     let mut links = Vec::new();
@@ -761,9 +803,15 @@ fn walk_dir(dir: &Path) -> std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         for entry in fs::read_dir(&d)? {
             let entry = entry?;
             let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
                 continue;
+            }
+            if name.to_str().is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("file name is not valid UTF-8: {path:?}"),
+                ));
             }
             let ft = entry.file_type()?;
             if ft.is_symlink() {
@@ -785,7 +833,6 @@ fn resolve_symlinks<'a>(
     links: &[PathBuf],
     files: impl Iterator<Item = &'a str>,
 ) -> Vec<(String, String)> {
-    use std::collections::HashSet;
     let files: HashSet<&str> = files.collect();
     let graph: HashMap<String, Option<String>> = links
         .iter()
@@ -797,37 +844,78 @@ fn resolve_symlinks<'a>(
             (rel, target)
         })
         .collect();
-    let mut resolved: HashMap<String, Option<String>> = HashMap::new();
+    let mut resolver = ChainResolver::new(&files, |link| graph.get(link)?.as_deref());
     let mut redirects = Vec::new();
     for link in links {
         let rel = normalize_within(root, link).unwrap();
-        let mut current = rel.clone();
-        let mut chain = HashSet::new();
-        let terminal = loop {
-            if files.contains(current.as_str()) {
-                break Some(current);
-            }
-            if let Some(cached) = resolved.get(&current) {
-                break cached.clone();
-            }
-            if !chain.insert(current.clone()) {
-                break None;
-            }
-            match graph.get(&current).and_then(Option::as_ref) {
-                Some(target) => current = target.clone(),
-                None => break None,
-            }
-        };
-        for node in chain {
-            resolved.insert(node, terminal.clone());
-        }
-        if let Some(target) = terminal {
-            redirects.push((rel, target));
+        if let Some(target) = resolver.resolve(&rel) {
+            redirects.push((rel, target.to_owned()));
         } else {
             eprintln!("zimwriterfs: skipping symlink {rel}: cyclic chain or target not ingested");
         }
     }
     redirects
+}
+
+struct Redirect {
+    path: String,
+    title: String,
+    target: String,
+}
+
+/// The redirects whose chain ends at a member of `targets`.
+fn redirects_to<'a>(redirects: &'a [Redirect], targets: &HashSet<&'a str>) -> Vec<&'a Redirect> {
+    let graph: HashMap<&str, &str> = redirects
+        .iter()
+        .map(|r| (r.path.as_str(), r.target.as_str()))
+        .collect();
+    let mut resolver = ChainResolver::new(targets, |path| graph.get(path).copied());
+    redirects
+        .iter()
+        .filter(|r| resolver.resolve(&r.path).is_some())
+        .collect()
+}
+
+/// Follows links until they reach one of `terminals`. Outcomes are
+/// remembered for the whole chain, so resolving every link is linear.
+struct ChainResolver<'a, F> {
+    terminals: &'a HashSet<&'a str>,
+    next: F,
+    resolved: HashMap<&'a str, Option<&'a str>>,
+}
+
+impl<'a, F: Fn(&str) -> Option<&'a str>> ChainResolver<'a, F> {
+    fn new(terminals: &'a HashSet<&'a str>, next: F) -> Self {
+        Self {
+            terminals,
+            next,
+            resolved: HashMap::new(),
+        }
+    }
+
+    /// `None` for a cycle or a chain that leaves the graph elsewhere.
+    fn resolve(&mut self, start: &str) -> Option<&'a str> {
+        let mut chain = HashSet::new();
+        let mut current = (self.next)(start)?;
+        let terminal = loop {
+            if self.terminals.contains(current) {
+                break Some(current);
+            }
+            if let Some(&known) = self.resolved.get(current) {
+                break known;
+            }
+            if !chain.insert(current) {
+                break None;
+            }
+            match (self.next)(current) {
+                Some(target) => current = target,
+                None => break None,
+            }
+        };
+        self.resolved
+            .extend(chain.into_iter().map(|link| (link, terminal)));
+        terminal
+    }
 }
 
 /// Normalise `p` (which may contain `.` / `..` components) and
@@ -879,7 +967,9 @@ fn should_compress(mime: &str) -> bool {
     )
 }
 
-fn mime_for_path(p: &Path) -> String {
+/// Mimetype for a known file extension. `None` calls for [`sniff_mime`]:
+/// whatever follows the last dot of `St. Louis` is not really an extension.
+fn mime_for_path(p: &Path) -> Option<&'static str> {
     static TABLE: &[(&str, &str)] = &[
         ("html", "text/html"),
         ("htm", "text/html"),
@@ -916,22 +1006,16 @@ fn mime_for_path(p: &Path) -> String {
         ("md", "text/markdown"),
         ("csv", "text/csv"),
         ("tsv", "text/tab-separated-values"),
+        ("wasm", "application/wasm"),
     ];
     // Built once — this runs per input file, so rebuilding the map on
     // every call was one HashMap allocation + ~38 hashes per file.
     static MAP: std::sync::OnceLock<HashMap<&'static str, &'static str>> =
         std::sync::OnceLock::new();
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    if let Some(ref e) = ext {
-        let map = MAP.get_or_init(|| TABLE.iter().copied().collect());
-        if let Some(&m) = map.get(e.as_str()) {
-            return m.to_string();
-        }
-    }
-    "application/octet-stream".to_string()
+    let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+    MAP.get_or_init(|| TABLE.iter().copied().collect())
+        .get(ext.as_str())
+        .copied()
 }
 
 /// Best-effort content sniff for files whose extension didn't resolve
@@ -998,7 +1082,8 @@ fn sniff_mime(head: &[u8]) -> Option<&'static str> {
 }
 
 /// Pull `<title>...</title>` out of an HTML body the caller already
-/// has in memory. Returns `None` on non-HTML or no title tag. This
+/// has in memory, as plain text. Returns `None` on non-HTML and when
+/// there is no title tag or nothing in it. This
 /// is the in-memory variant — the per-walk loop reads each HTML
 /// file's bytes once into a `Vec<u8>` for the body and reuses
 /// those same bytes here, avoiding a second `fs::read` of the
@@ -1009,29 +1094,22 @@ fn derive_title_from_bytes(bytes: &[u8]) -> Option<String> {
     // Case-insensitive byte search — lowercasing the whole body just to
     // locate one tag allocated a full copy of every HTML file (tens of
     // GB of transient churn on a large build).
-    let s = find_ascii_ci(text.as_bytes(), b"<title>")? + "<title>".len();
-    let e = find_ascii_ci(&text.as_bytes()[s..], b"</title>")?;
-    // Titles routinely wrap across lines inside the tag; collapse all
-    // whitespace (including newlines/tabs, which the writer rejects as
-    // control characters) to single spaces.
-    let mut title = String::with_capacity(e);
-    for word in text[s..s + e].split_whitespace() {
-        if !title.is_empty() {
-            title.push(' ');
+    let mut rest = text;
+    let raw = loop {
+        rest = &rest[html::find_ascii_ci(rest.as_bytes(), b"<title")? + "<title".len()..];
+        // Not `<titlebar>`; attributes are fine.
+        if rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
+            let body = &rest[rest.find('>')? + 1..];
+            break &body[..html::find_ascii_ci(body.as_bytes(), b"</title")?];
         }
-        title.push_str(word);
-    }
-    Some(title)
-}
-
-/// Position of the ASCII-case-insensitive `needle` in `hay`; `needle`
-/// must already be lowercase.
-fn find_ascii_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    hay.windows(needle.len())
-        .position(|w| w.iter().zip(needle).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+    };
+    // Titles routinely wrap across lines inside the tag; collapse all
+    // whitespace (including newlines/tabs) to single spaces, and drop other
+    // control characters: the writer rejects both.
+    let printable =
+        html::decode_entities(raw).replace(|c: char| c.is_control() && !c.is_whitespace(), "");
+    let title = printable.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!title.is_empty()).then_some(title)
 }
 
 fn chrono_today_iso() -> String {

@@ -4,8 +4,8 @@
 //! Subcommands:
 //! ```text
 //! zimru info <file>                 # header + counts + main entry + checksum status
-//! zimru list <file> [--limit N]     # list entries in path order
-//! zimru titles <file> [--limit N]   # list entries in title order
+//! zimru list <file> [--limit N | --all]    # list entries in path order
+//! zimru titles <file> [--limit N | --all]  # list entries in title order
 //! zimru meta <file> [<key>]         # list metadata keys, or dump one
 //! zimru get <file> <path>           # write the named entry's bytes to stdout
 //! zimru check <file>                # verify the trailing MD5 checksum
@@ -18,17 +18,26 @@ use std::process::ExitCode;
 
 use zimru::{Archive, Error};
 
+#[path = "_args.rs"]
+mod args;
+#[path = "_namespaces.rs"]
+mod namespaces;
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let args = match args::utf8_args("zimru") {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
+    let out = &mut io::BufWriter::new(io::stdout().lock());
     let res = match args.get(1).map(String::as_str) {
-        Some("info") => cmd_info(&args[2..]),
-        Some("list") => cmd_list(&args[2..], false),
-        Some("titles") => cmd_list(&args[2..], true),
-        Some("meta") => cmd_meta(&args[2..]),
-        Some("get") => cmd_get(&args[2..]),
-        Some("check") => cmd_check(&args[2..]),
-        Some("mimes") => cmd_mimes(&args[2..]),
-        Some("readall") => cmd_readall(&args[2..]),
+        Some("info") => cmd_info(&args[2..], out),
+        Some("list") => cmd_list(&args[2..], false, out),
+        Some("titles") => cmd_list(&args[2..], true, out),
+        Some("meta") => cmd_meta(&args[2..], out),
+        Some("get") => cmd_get(&args[2..], out),
+        Some("check") => cmd_check(&args[2..], out),
+        Some("mimes") => cmd_mimes(&args[2..], out),
+        Some("readall") => cmd_readall(&args[2..], out),
         Some("--help") | Some("-h") | None => {
             usage();
             return ExitCode::SUCCESS;
@@ -39,8 +48,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let broken_pipe = |e: &io::Error| e.kind() == io::ErrorKind::BrokenPipe;
+    // Flush even after an error: earlier output is still wanted.
+    let res = match (res, out.flush()) {
+        (Ok(_), Err(e)) if !broken_pipe(&e) => Err(e.into()),
+        (res, _) => res,
+    };
     match res {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
+        // The reader (`head`, a pager) has seen enough.
+        Err(Error::Io(ref io_err)) if broken_pipe(io_err) => ExitCode::SUCCESS,
         Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput => {
             eprintln!("zimru: {io_err}");
             ExitCode::from(2)
@@ -56,8 +73,8 @@ fn usage() {
     eprintln!(
         "usage:\n  \
          zimru info <file>\n  \
-         zimru list <file> [--limit N]\n  \
-         zimru titles <file> [--limit N]\n  \
+         zimru list <file> [--limit N | --all]     (default: first 50)\n  \
+         zimru titles <file> [--limit N | --all]   (default: first 50)\n  \
          zimru meta <file> [<key>]\n  \
          zimru get <file> <path>\n  \
          zimru check <file>\n  \
@@ -66,46 +83,51 @@ fn usage() {
     );
 }
 
-fn cmd_info(args: &[String]) -> Result<(), Error> {
+fn cmd_info(args: &[String], out: &mut impl Write) -> Result<ExitCode, Error> {
     let path = single_file_arg(args, "info")?;
     let arc = Archive::open(path)?;
     let h = arc.header();
-    println!("file:           {path}");
-    println!("version:        {}.{}", h.major_version, h.minor_version);
-    println!(
+    writeln!(out, "file:           {path}")?;
+    writeln!(
+        out,
+        "version:        {}.{}",
+        h.major_version, h.minor_version
+    )?;
+    writeln!(
+        out,
         "namespaces:     {}",
         if h.uses_new_namespaces() {
             "new (C/M/W/X)"
         } else {
             "legacy (A/I/M/...)"
         }
-    );
-    println!("uuid:           {}", hex_lower(&h.uuid));
-    println!("entry_count:    {}", h.entry_count);
-    println!("cluster_count:  {}", h.cluster_count);
-    println!("url_ptr_pos:    {}", h.url_ptr_pos);
-    println!("title_ptr_pos:  {}", h.title_ptr_pos);
-    println!("cluster_ptr_pos:{}", h.cluster_ptr_pos);
-    println!("mime_list_pos:  {}", h.mime_list_pos);
-    println!("checksum_pos:   {}", h.checksum_pos);
-    println!("mime_types:     {}", arc.mime_list().len());
-    println!("has_main_page:  {}", arc.has_main_entry());
+    )?;
+    writeln!(out, "uuid:           {}", hex_lower(&h.uuid))?;
+    writeln!(out, "entry_count:    {}", h.entry_count)?;
+    writeln!(out, "cluster_count:  {}", h.cluster_count)?;
+    writeln!(out, "url_ptr_pos:    {}", h.url_ptr_pos)?;
+    writeln!(out, "title_ptr_pos:  {}", h.title_ptr_pos)?;
+    writeln!(out, "cluster_ptr_pos:{}", h.cluster_ptr_pos)?;
+    writeln!(out, "mime_list_pos:  {}", h.mime_list_pos)?;
+    writeln!(out, "checksum_pos:   {}", h.checksum_pos)?;
+    writeln!(out, "mime_types:     {}", arc.mime_list().len())?;
+    writeln!(out, "has_main_page:  {}", arc.has_main_entry())?;
     if arc.has_main_entry() {
         if let Ok(e) = arc.main_entry() {
-            println!("main_namespace: {}", char::from(e.namespace()));
-            println!("main_path:      {}", e.path());
-            println!("main_title:     {}", e.title());
-            println!("main_redirect:  {}", e.is_redirect());
+            writeln!(out, "main_namespace: {}", char::from(e.namespace()))?;
+            writeln!(out, "main_path:      {}", e.path())?;
+            writeln!(out, "main_title:     {}", e.title())?;
+            writeln!(out, "main_redirect:  {}", e.is_redirect())?;
         }
     }
-    println!("has_checksum:   {}", arc.has_checksum());
+    writeln!(out, "has_checksum:   {}", arc.has_checksum())?;
     if arc.has_checksum() {
-        println!("checksum:       {}", hex_lower(&arc.checksum()?));
+        writeln!(out, "checksum:       {}", hex_lower(&arc.checksum()?))?;
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_list(args: &[String], by_title: bool) -> Result<(), Error> {
+fn cmd_list(args: &[String], by_title: bool, out: &mut impl Write) -> Result<ExitCode, Error> {
     let path = args.first().ok_or_else(io_arg)?;
     if path.starts_with('-') {
         return Err(bad_arg(format!("expected <file>, got option `{path}`")));
@@ -142,28 +164,22 @@ fn cmd_list(args: &[String], by_title: bool) -> Result<(), Error> {
     } else {
         Box::new(arc.iter_by_path())
     };
-    let mut count = 0usize;
-    for ent in iter {
+    for ent in iter.take(limit.unwrap_or(usize::MAX)) {
         let e = ent?;
         let kind = if e.is_redirect() { "R" } else { "A" };
         let ns = char::from(e.namespace());
-        println!(
+        writeln!(
+            out,
             "{:>6}  {kind} {ns}/{}    {}",
             e.index(),
             e.path(),
             e.title()
-        );
-        count += 1;
-        if let Some(lim) = limit {
-            if count >= lim {
-                break;
-            }
-        }
+        )?;
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_meta(args: &[String]) -> Result<(), Error> {
+fn cmd_meta(args: &[String], out: &mut impl Write) -> Result<ExitCode, Error> {
     let path = args.first().ok_or_else(io_arg)?;
     if path.starts_with('-') {
         return Err(bad_arg(format!("expected <file>, got option `{path}`")));
@@ -174,16 +190,16 @@ fn cmd_meta(args: &[String]) -> Result<(), Error> {
     let arc = Archive::open(path)?;
     if let Some(key) = args.get(1) {
         let bytes = arc.get_metadata(key)?;
-        io::stdout().write_all(&bytes)?;
+        out.write_all(&bytes)?;
     } else {
         for k in arc.get_metadata_keys() {
-            println!("{k}");
+            writeln!(out, "{k}")?;
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_get(args: &[String]) -> Result<(), Error> {
+fn cmd_get(args: &[String], out: &mut impl Write) -> Result<ExitCode, Error> {
     let path = args.first().ok_or_else(io_arg)?;
     if path.starts_with('-') {
         return Err(bad_arg(format!("expected <file>, got option `{path}`")));
@@ -193,43 +209,28 @@ fn cmd_get(args: &[String]) -> Result<(), Error> {
         return Err(bad_arg(format!("unexpected argument `{extra}`")));
     }
     let arc = Archive::open(path)?;
-    let entry = if let Some((ns, rest)) = ns_split(want) {
-        arc.entry_by_ns_path(ns, rest)?
-    } else {
-        arc.get_entry_by_path(want)?
-    };
-    let item = entry.get_item(true)?;
-    io::stdout().write_all(item.get_data()?.data())?;
-    Ok(())
+    let item = namespaces::lookup(&arc, None, want)?.get_item(true)?;
+    out.write_all(item.get_data()?.data())?;
+    Ok(ExitCode::SUCCESS)
 }
 
-/// Split a "<letter>/<rest>" path into (namespace, rest). Used when the CLI
-/// needs to address a non-content namespace explicitly (X, M, W).
-fn ns_split(path: &str) -> Option<(u8, &str)> {
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b'/' && bytes[0].is_ascii_uppercase() {
-        Some((bytes[0], &path[2..]))
-    } else {
-        None
-    }
-}
-
-fn cmd_check(args: &[String]) -> Result<(), Error> {
+fn cmd_check(args: &[String], out: &mut impl Write) -> Result<ExitCode, Error> {
     let path = single_file_arg(args, "check")?;
     let arc = Archive::open(path)?;
     if !arc.has_checksum() {
-        println!("no checksum present");
-        return Ok(());
+        writeln!(out, "no checksum present")?;
+        return Ok(ExitCode::SUCCESS);
     }
     let ok = arc.check()?;
-    println!("checksum: {}", if ok { "OK" } else { "MISMATCH" });
-    if !ok {
-        std::process::exit(2);
-    }
-    Ok(())
+    writeln!(out, "checksum: {}", if ok { "OK" } else { "MISMATCH" })?;
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
 }
 
-fn cmd_readall(args: &[String]) -> Result<(), Error> {
+fn cmd_readall(args: &[String], out: &mut impl Write) -> Result<ExitCode, Error> {
     let path = args.first().ok_or_else(io_arg)?;
     if path.starts_with('-') {
         return Err(bad_arg(format!("expected <file>, got option `{path}`")));
@@ -270,30 +271,16 @@ fn cmd_readall(args: &[String]) -> Result<(), Error> {
     for i in 0..n {
         let entry = arc.entry_by_url_index(i)?;
         if let Some(h) = content.as_mut() {
-            let modern = arc.header().uses_new_namespaces();
-            // Mirrors zimrecreate's content rule: legacy Z (old Xapian
-            // index) is regenerated, not user content.
-            let included = if modern {
-                entry.namespace() == b'C'
-            } else {
-                !matches!(entry.namespace(), b'M' | b'X' | b'Z')
-            };
-            if included {
+            if namespaces::is_content(&arc, entry.namespace()) {
                 content_entries += 1;
                 // Length framing distinguishes boundaries, empty blobs and types.
                 // Legacy recreation qualifies paths before moving them into C.
-                let canonical_path = |e: &zimru::Entry| {
-                    if modern {
-                        e.path().to_owned()
-                    } else {
-                        format!("{}/{}", char::from(e.namespace()), e.path())
-                    }
-                };
-                hash_field(h, canonical_path(&entry).as_bytes());
+                hash_field(h, namespaces::entry_path(&arc, &entry).as_bytes());
                 hash_field(h, entry.title().as_bytes());
                 h.consume([u8::from(entry.is_redirect())]);
                 if entry.is_redirect() {
-                    hash_field(h, canonical_path(&entry.get_redirect_entry()?).as_bytes());
+                    let target = entry.get_redirect_entry()?;
+                    hash_field(h, namespaces::entry_path(&arc, &target).as_bytes());
                 } else {
                     let item = entry.get_item(false)?;
                     hash_field(h, item.mimetype().as_bytes());
@@ -315,29 +302,29 @@ fn cmd_readall(args: &[String]) -> Result<(), Error> {
     }
     let elapsed = start.elapsed();
     if !quiet {
-        println!("entries:        {n}");
-        println!("articles:       {articles}");
-        println!("redirects:      {redirects}");
-        println!("total_bytes:    {total_bytes}");
-        println!("elapsed_ms:     {}", elapsed.as_millis());
+        writeln!(out, "entries:        {n}")?;
+        writeln!(out, "articles:       {articles}")?;
+        writeln!(out, "redirects:      {redirects}")?;
+        writeln!(out, "total_bytes:    {total_bytes}")?;
+        writeln!(out, "elapsed_ms:     {}", elapsed.as_millis())?;
         let mb = total_bytes as f64 / (1024.0 * 1024.0);
         let secs = elapsed.as_secs_f64();
         if secs > 0.0 {
-            println!("throughput_MBs: {:.2}", mb / secs);
+            writeln!(out, "throughput_MBs: {:.2}", mb / secs)?;
         }
         if let Some(h) = hasher {
             let d: [u8; 16] = h.finalize().0;
-            println!("blob_md5:       {}", hex_lower(&d));
+            writeln!(out, "blob_md5:       {}", hex_lower(&d))?;
         }
     }
     if let Some(h) = content {
         let digest: [u8; 16] = h.finalize().0;
         // Explicit requested digests are machine-readable even with --quiet.
         // This compares user entries, not regenerated M/X/W metadata or layout.
-        println!("content_entries: {content_entries}");
-        println!("content_md5: {}", hex_lower(&digest));
+        writeln!(out, "content_entries: {content_entries}")?;
+        writeln!(out, "content_md5: {}", hex_lower(&digest))?;
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn hash_field(h: &mut md5::Context, value: &[u8]) {
@@ -345,13 +332,13 @@ fn hash_field(h: &mut md5::Context, value: &[u8]) {
     h.consume(value);
 }
 
-fn cmd_mimes(args: &[String]) -> Result<(), Error> {
+fn cmd_mimes(args: &[String], out: &mut impl Write) -> Result<ExitCode, Error> {
     let path = single_file_arg(args, "mimes")?;
     let arc = Archive::open(path)?;
     for (i, m) in arc.mime_list().iter().enumerate() {
-        println!("{:>4}  {m}", i);
+        writeln!(out, "{:>4}  {m}", i)?;
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn single_file_arg<'a>(args: &'a [String], subcommand: &str) -> Result<&'a str, Error> {

@@ -2,6 +2,8 @@
 # Three-way verification through the external libzim-backed zim-manifest.
 # Its user-entry rows exclude regenerated metadata/indexes. Counts are checked
 # independently with zimdump info, including an explicit zero-entry case.
+# For archives with the content namespace. A legacy source is reported as
+# different: its manifest includes metadata, and recreating renames its paths.
 # Usage: bench/content-verify.sh <zim>...; env: UPSTREAM_DIR ZIM_MANIFEST
 # ZIMRU_RECREATE ZIMRU_DUMP XAPIANBUILDER THREADS LEVEL OUT KEEP
 set -uo pipefail

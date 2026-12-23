@@ -300,46 +300,61 @@ impl IndexHelper {
         })
     }
 
-    /// Feed one entry to the title index. Always called for content
-    /// entries (title DB indexes everything in namespace C, regardless
-    /// of mimetype).
-    pub fn feed_title(&mut self, path: &str, title: &str, target_path: &str) {
-        let State::Active { title: Some(t), .. } = &mut self.state else {
-            return;
-        };
-        let buf = encode_title_doc(path, title, target_path);
-        write_raw(t, &buf);
+    /// Whether anything is being indexed, i.e. feeding has an effect.
+    pub fn is_active(&self) -> bool {
+        matches!(self.state, State::Active { .. })
     }
 
-    /// Feed one entry to the fulltext index. Skip non-HTML entries:
-    /// libzim's fulltext indexer only sees `text/html` (everything
-    /// else has `hasIndexData() == false`).
+    /// Feed one content item to both indexes. Only front articles
+    /// (`text/html`) are indexed, titles included: libzim fills its title
+    /// index solely from FRONT_ARTICLE entries. Feeding every item (map
+    /// tiles, fonts, `.pbf` vector chunks) instead bloated the suggestion
+    /// index by ~1000× on asset-heavy archives.
     ///
     /// `title` must be the entry's RAW title, exactly as it will be
     /// stored in the dirent. Since xapianbuilder's 2026-06 writer
     /// improvements the helper does its own normalisation for
     /// fulltext mode — callers must not pre-strip/fold titles (doing
     /// so would make the indexed title diverge from the stored one).
-    pub fn feed_fulltext(
+    ///
+    /// `body` is read as UTF-8 lossily: ill-formed bytes are not valid HTML
+    /// to an HTML parser anyway.
+    pub fn feed_item(
         &mut self,
         path: &str,
         title: &str,
         mimetype: &str,
-        body: &str,
+        body: &[u8],
         language: &str,
     ) {
         if !mimetype.starts_with("text/html") {
             return;
         }
-        let State::Active {
+        self.feed_title(path, title, "");
+        if let State::Active {
             fulltext: Some(fulltext),
             ..
         } = &mut self.state
-        else {
+        {
+            let body = String::from_utf8_lossy(body);
+            let buf = encode_fulltext_doc(path, title, mimetype, &body, language);
+            write_raw(fulltext, &buf);
+        }
+    }
+
+    /// Feed one redirect to the title index. For the same reason as in
+    /// [`IndexHelper::feed_item`], callers pass only redirects that resolve
+    /// to a front article.
+    pub fn feed_redirect(&mut self, path: &str, title: &str, target_path: &str) {
+        self.feed_title(path, title, target_path);
+    }
+
+    fn feed_title(&mut self, path: &str, title: &str, target_path: &str) {
+        let State::Active { title: Some(t), .. } = &mut self.state else {
             return;
         };
-        let buf = encode_fulltext_doc(path, title, mimetype, body, language);
-        write_raw(fulltext, &buf);
+        let buf = encode_title_doc(path, title, target_path);
+        write_raw(t, &buf);
     }
 
     /// Close stdin on both children, wait, and return the produced

@@ -16,13 +16,19 @@ use std::process::ExitCode;
 
 use zimru::{Archive, Error};
 
+#[path = "_args.rs"]
+mod args;
+
 const VERSION: &str = "zimsplit (zimru) 0.1.0";
 const DEFAULT_SIZE: u64 = 2_000_000_000;
 const READ_BUF: usize = 4 * 1024 * 1024;
 const MAX_PARTS: usize = 26 * 26;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let args = match args::utf8_args("zimsplit") {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
     let mut prefix: Option<String> = None;
     let mut size: u64 = DEFAULT_SIZE;
     let mut force = false;
@@ -43,7 +49,11 @@ fn main() -> ExitCode {
             _ if a.starts_with("--prefix=") => prefix = Some(a[9..].to_string()),
             "--prefix" => {
                 i += 1;
-                prefix = args.get(i).cloned();
+                let Some(value) = args.get(i) else {
+                    eprintln!("zimsplit: --prefix requires a value");
+                    return ExitCode::from(2);
+                };
+                prefix = Some(value.clone());
             }
             _ if a.starts_with("--size=") => {
                 let Some(parsed) = parse_size(&a[7..]) else {
@@ -62,6 +72,10 @@ fn main() -> ExitCode {
             }
             _ if a.starts_with('-') => {
                 eprintln!("zimsplit: unknown option `{a}`");
+                return ExitCode::from(2);
+            }
+            _ if file.is_some() => {
+                eprintln!("zimsplit: unexpected positional argument `{a}`");
                 return ExitCode::from(2);
             }
             _ => file = Some(a.clone()),

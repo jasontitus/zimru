@@ -54,8 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   large items of known size.
 - `cli` / `build`: `zimwriterfs`, `zimrecreate`, and `zimru` reject invalid
   numeric flags with exit code 2; `zimcheck -W` enforces its worker pool;
-  `zimwriterfs`/`zimrecreate` fail closed when an explicit `xapianbuilder`
-  path is invalid or the child exits non-zero; `build.rs` falls back to
+  `zimwriterfs`/`zimrecreate` warn and build without indexes when
+  `xapianbuilder` cannot be found, even if its path was given explicitly, and
+  fail when a helper that was found cannot start, exits non-zero, stops reading
+  or produces no index; `build.rs` falls back to
   `OUT_DIR` for the generated header when the source tree is read-only.
 - `writer`: `Creator::set_streaming_encode_threshold` to override the
   256 MiB chunked-item streaming-encode cutoff (used by tests and
@@ -174,6 +176,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "no keys" for the life of the handle. Header comments no longer tell callers
   to delete the destination after a failed `zimru_creator_write_to`; that would
   remove the previous archive.
+- Legacy archives: `zimcheck`, `zimdump` and `zimbench` cover every content
+  namespace. `zimdump` lists and exports namespace-qualified paths, so `A/x`
+  and `I/x` no longer collide and links between exported files work. `zimru
+  get` finds paths such as `A/Home` that `zimrecreate` writes into modern
+  archives.
+- `zimcheck`: decodes character references in links, checks pages that are not
+  UTF-8, ignores script text, and reports links above the root and redirects
+  to missing entries. Every error appears in the `-J` output. `-L` takes linear
+  time on long redirect chains.
+- `zimdump dump`: `foo/` beside `foo` goes to `_exceptions/`, and an unreadable
+  cluster costs only its own entries.
+- `zimwriterfs`: sniffs the type of files with an unknown extension (`St.
+  Louis`), decodes character references in titles, bounds the bytes read ahead
+  (`--max-memory` lowers the bound), and rejects a missing `--welcome` page and
+  file names that are not UTF-8 before packing.
+- `zimwriterfs` / `zimrecreate`: only HTML entries and redirects to them enter
+  the title index. `zimrecreate` keeps metadata stored as a redirect.
+  Compression levels outside the documented range are usage errors.
+- `zimru` / `zimbench`: exit quietly when the reader closes the pipe. All tools
+  report malformed, surplus or non-UTF-8 arguments with exit code 2.
+- `bench/parity.sh` builds before it looks for the binaries;
+  `creation-bench.sh` ignores scores when it compares search results.
 - `bench/content-verify.sh`: accepts the two row shapes `zim-manifest` writes;
   it rejected the manifest of every archive with entries.
 - `zimdump` / `zimwriterfs`: dump collisions and symlink round-trip; `dump` is
@@ -278,7 +302,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is canonicalized once and accepted; archive-controlled components below
   it remain `O_NOFOLLOW`.
 - Bench harnesses: commands are argv vectors / `printf %q`-escaped, and
-  scratch directories default to `mktemp -d`.
+  scratch directories default to `mktemp -d`, except that
+  `cache_aware_compare.sh` keeps its patched tools in `SHIM_BINS_DIR`.
 - `zimdump dump`: without `--ns`, modern archives dump only the `C`
   namespace (as `list`/`info` already did and as upstream 3.8.0 does), so
   `M/Title` no longer flattens onto `C/Title`; legacy archives still dump

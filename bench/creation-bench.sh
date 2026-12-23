@@ -144,8 +144,8 @@ index_verdict() {
     local a b
     "$UP_SEARCH" "$src" "$query" > "$out.source-search" 2> "$out.source-search.stderr" || { echo ERROR; return 1; }
     "$UP_SEARCH" "$out" "$query" > "$out.search" 2> "$out.search.stderr" || { echo ERROR; return 1; }
-    a=$(awk -F '\\t' '/^score/ { sub(/^[^\\t]*\\t[^\\t]*\\t/, ""); print; exit }' "$out.source-search")
-    b=$(awk -F '\\t' '/^score/ { sub(/^[^\\t]*\\t[^\\t]*\\t/, ""); print; exit }' "$out.search")
+    a=$(awk -F '\t' '/^score/ { sub(/^[^\t]*\t[^\t]*\t/, ""); print; exit }' "$out.source-search")
+    b=$(awk -F '\t' '/^score/ { sub(/^[^\t]*\t[^\t]*\t/, ""); print; exit }' "$out.search")
     if [[ -z "$a" || -z "$b" ]]; then echo NOHITS; return 1
     elif [[ "$a" == "$b" ]]; then echo OK
     else echo MISMATCH; return 1; fi
