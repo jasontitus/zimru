@@ -209,7 +209,15 @@ fn cmd_get(args: &[String], out: &mut impl Write) -> Result<ExitCode, Error> {
         return Err(bad_arg(format!("unexpected argument `{extra}`")));
     }
     let arc = Archive::open(path)?;
-    let item = namespaces::lookup(&arc, None, want)?.get_item(true)?;
+    // `M/Title` names the metadata even where content has that path too, which
+    // stays reachable as `C/M/Title`.
+    let entry = match want.as_bytes() {
+        [ns @ b'A'..=b'Z', b'/', ..] => arc
+            .entry_by_ns_path(*ns, &want[2..])
+            .or_else(|_| namespaces::lookup(&arc, None, want))?,
+        _ => namespaces::lookup(&arc, None, want)?,
+    };
+    let item = entry.get_item(true)?;
     out.write_all(item.get_data()?.data())?;
     Ok(ExitCode::SUCCESS)
 }

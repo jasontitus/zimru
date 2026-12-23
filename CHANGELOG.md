@@ -179,8 +179,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Legacy archives: `zimcheck`, `zimdump` and `zimbench` cover every content
   namespace. `zimdump` lists and exports namespace-qualified paths, so `A/x`
   and `I/x` no longer collide and links between exported files work. `zimru
-  get` finds paths such as `A/Home` that `zimrecreate` writes into modern
-  archives.
+  get` falls back to the plain path when there is no such namespace entry, which
+  finds the `A/Home` paths that `zimrecreate` writes into modern archives.
 - `zimcheck`: decodes character references in links, checks pages that are not
   UTF-8, ignores script text, and reports links above the root and redirects
   to missing entries. Every error appears in the `-J` output. `-L` takes linear
@@ -193,7 +193,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file names that are not UTF-8 before packing.
 - `zimwriterfs` / `zimrecreate`: only HTML entries and redirects to them enter
   the title index. `zimrecreate` keeps metadata stored as a redirect.
-  Compression levels outside the documented range are usage errors.
+  Compression levels outside the documented range (zstd 0 to 22, xz 0 to 9) are
+  usage errors.
 - `zimru` / `zimbench`: exit quietly when the reader closes the pipe. All tools
   report malformed, surplus or non-UTF-8 arguments with exit code 2.
 - `bench/parity.sh` builds before it looks for the binaries;

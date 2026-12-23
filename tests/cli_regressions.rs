@@ -54,6 +54,11 @@ fn zimcheck_decodes_and_resolves_valid_links() {
         "../Bob's",
         "../foo?a=1&amp;b=2",
         "&#104;ttps://example.org/",
+        " https://example.org/ ",
+        "&#32;https://example.org/",
+        "%20https://example.org/",
+        "[https://example.org/",
+        " ../foo ",
     ] {
         let (code, report) = check_links(format!("<a href=\"{link}\">x</a>"));
         assert_eq!(code, 0, "{link}: {report}");
@@ -88,6 +93,8 @@ fn zimcheck_finds_links_in_any_attribute_spelling() {
         b"1 < 2 and <a href=\"gone\">x</a>",
         b"<script>if (a<b) x='</scrip'</script><a href=\"gone\">x</a>",
         b"<!-- <a> --><a href=\"gone\">x</a>",
+        b"<!--><a href=\"gone\">x</a><!-- -->",
+        b"<!---><a href=\"gone\">x</a><!-- -->",
         // A page that is not UTF-8 is still checked.
         b"caf\xe9 <a href=\"gone\">x</a>",
     ] {
@@ -113,6 +120,33 @@ fn zimcheck_ignores_text_that_only_looks_like_a_link() {
         let (code, report) = check_links(body);
         assert_eq!(code, 0, "{body}: {report}");
     }
+}
+
+#[test]
+fn zimcheck_finds_external_dependencies_padded_with_space() {
+    let dir = TempDir::new();
+    let page = "<img src=\" https://example.org/a.png \">";
+    let zim = saved(&dir, Zim::modern().html("C/page", page));
+    let report = exits_with(1, run(ZIMCHECK, &["-X"], &zim));
+    assert!(
+        report.contains("https://example.org/a.png is an external"),
+        "{report}"
+    );
+}
+
+#[test]
+fn zimdump_redirect_index_is_archive_wide_outside_the_listed_namespace() {
+    let dir = TempDir::new();
+    let zim = saved(
+        &dir,
+        Zim::modern()
+            .html("C/a", "x")
+            .html("C/b", "x")
+            .redirect("C/c", "M/Title")
+            .blob("M/Title", "text/plain", "title"),
+    );
+    let list = succeed(run(ZIMDUMP, &["list", "--details"], &zim));
+    assert!(list.contains("* redirect index: 3\n"), "{list}");
 }
 
 #[test]
@@ -253,7 +287,7 @@ fn dump_survives_an_unreadable_cluster() {
 // ------------------------------------------------- zimru, zimbench, zimsplit
 
 #[test]
-fn zimru_get_prefers_the_plain_path_over_a_namespace() {
+fn zimru_get_tries_the_namespace_then_the_plain_path() {
     let dir = TempDir::new();
     let zim = saved(
         &dir,
@@ -265,7 +299,8 @@ fn zimru_get_prefers_the_plain_path_over_a_namespace() {
     );
     for (path, body) in [
         ("A/Home", "content"),
-        ("M/Title", "shadow"),
+        ("M/Title", "title"),
+        ("C/M/Title", "shadow"),
         ("M/Name", "name"),
     ] {
         let mut command = Command::new(ZIMRU);
@@ -430,6 +465,12 @@ mod writer {
         let large = format!("{page}{}", " ".repeat(5 << 20));
         fs::write(root.join("Mt. Large"), large).unwrap();
         fs::write(root.join("blob.unknown"), [0, 1, 2, 3]).unwrap();
+        // The start of a tar file whose first member is a web page.
+        let mut tar = b"page.html".to_vec();
+        tar.resize(512, 0);
+        tar.extend_from_slice(page.as_bytes());
+        fs::write(root.join("docs.tar"), tar).unwrap();
+        fs::write(root.join("log.vue"), "<template><header>hi</header>").unwrap();
         fs::write(root.join("app.wasm"), b"\0asm\x01\0\0\0").unwrap();
         let zim = dir.path("out.zim");
         succeed(write_site(&root, &zim, &["--without-indexes"]));
@@ -438,6 +479,8 @@ mod writer {
             ("St. Louis", "text/html"),
             ("Mt. Large", "text/html"),
             ("blob.unknown", "application/octet-stream"),
+            ("docs.tar", "application/octet-stream"),
+            ("log.vue", "text/plain"),
             ("app.wasm", "application/wasm"),
         ] {
             assert_eq!(archive.get_item(path).unwrap().mimetype(), mime, "{path}");
@@ -555,7 +598,7 @@ mod writer {
         let root = site(&dir);
         let source = saved(&dir, Zim::modern().html("C/a", "x"));
         let zim = dir.path("out.zim");
-        for level in ["0", "23", "-1"] {
+        for level in ["23", "-1"] {
             let flag = format!("--compression-level={level}");
             exits_with(2, write_site(&root, &zim, &[&flag]));
             exits_with(2, recreate(&source, &zim, &[&flag]));

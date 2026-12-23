@@ -19,7 +19,7 @@
 //!   --xapianbuilder-path P     override the $PATH lookup of that helper
 //!   -J, --threads <number>     encode worker pool size (default: one per CPU)
 //!   --compression none|zstd|xz choose cluster compression (default zstd)
-//!   --compression-level N      compression level (zstd: 1..=22, xz: 0..=9)
+//!   --compression-level N      compression level (zstd: 0..=22, xz: 0..=9)
 //!   --cluster-size BYTES       cluster size target (default 2MiB)
 //!   --cluster-by STRATEGY      single|mime|extension|path (default single)
 //! ```
@@ -236,7 +236,7 @@ fn main() -> ExitCode {
 
 fn print_help() {
     println!(
-        "\nzimrecreate recreates a ZIM file from an existing ZIM.\n\nUsage: zimrecreate ORIGIN_FILE OUTPUT_FILE [Options]\nOptions:\n\t-v, --version              print software version\n\t-j, --withoutFTIndex       skip the fulltext index (title index still built)\n\t--without-indexes          skip both the fulltext and title indexes\n\t-J, --threads <number>     encode worker pool size (default: one per CPU)\n\t--compression C            one of: none | zstd | xz  (default zstd)\n\t--compression-level N      compression level (zstd: 1..=22, xz: 0..=9)\n\t--cluster-size BYTES       cluster size target (default 2097152)\n\t--cluster-by S             how items share clusters: single | mime | extension | path  (default single)\n\t--xapianbuilder-path P     override $PATH lookup of the xapianbuilder helper\n"
+        "\nzimrecreate recreates a ZIM file from an existing ZIM.\n\nUsage: zimrecreate ORIGIN_FILE OUTPUT_FILE [Options]\nOptions:\n\t-v, --version              print software version\n\t-j, --withoutFTIndex       skip the fulltext index (title index still built)\n\t--without-indexes          skip both the fulltext and title indexes\n\t-J, --threads <number>     encode worker pool size (default: one per CPU)\n\t--compression C            one of: none | zstd | xz  (default zstd)\n\t--compression-level N      compression level (zstd: 0..=22, xz: 0..=9)\n\t--cluster-size BYTES       cluster size target (default 2097152)\n\t--cluster-by S             how items share clusters: single | mime | extension | path  (default single)\n\t--xapianbuilder-path P     override $PATH lookup of the xapianbuilder helper\n"
     );
 }
 
@@ -358,7 +358,9 @@ fn run(
             // else keeps its original mimetype (favicons are binary —
             // recording them as text/plain would corrupt them for
             // downstream readers).
-            let item = entry.get_item(true)?;
+            let item = entry.get_item(true).map_err(|e| {
+                zimru::Error::Io(std::io::Error::other(format!("metadata M/{path}: {e}")))
+            })?;
             let data = item.bytes()?;
             if let Some(side) = parse_illustration_path(path) {
                 creator.try_add_illustration(side, data)?;

@@ -1020,19 +1020,23 @@ fn scan_content(
                     // Links are ASCII-delimited, so a page in another encoding
                     // is still worth scanning.
                     let text = String::from_utf8_lossy(bytes);
-                    for (kind, target) in extract_link_targets(&text) {
-                        if !looks_like_url(target) {
+                    for (kind, link) in extract_link_targets(&text) {
+                        let link = link.trim_ascii();
+                        if !looks_like_url(link) {
                             continue;
                         }
+                        // A browser strips the space around a URL, too.
+                        let decoded = html::decode_entities(link);
+                        let target = decoded.trim_ascii();
                         if do_external
                             && kind == "src"
                             && (target.starts_with("http://") || target.starts_with("https://"))
                             && !b.path.starts_with('_')
                         {
-                            f.external.push(target.to_string());
+                            f.external.push(link.to_string());
                         }
                         if do_internal {
-                            classify_internal_link(arc, &b.path, target, &mut f);
+                            classify_internal_link(arc, &b.path, link, target, &mut f);
                         }
                     }
                 }
@@ -1053,12 +1057,24 @@ fn scan_content(
 }
 
 /// Classify one `href`/`src` value from article `base` as an invalid link,
-/// a dangling in-archive link, or fine. `base` is a qualified path.
-fn classify_internal_link(arc: &Archive, base: &str, link: &str, f: &mut PerEntryFinding) {
-    let target = html::decode_entities(link);
+/// a dangling in-archive link, or fine. `base` is a qualified path, `link`
+/// the value as written, and `target` what it decodes to.
+fn classify_internal_link(
+    arc: &Archive,
+    base: &str,
+    link: &str,
+    target: &str,
+    f: &mut PerEntryFinding,
+) {
     // Protocol-relative (`//host/x`) and scheme'd (`mailto:`, `data:`, …)
     // links leave the archive; a bare `#frag` stays on the current page.
-    if target.starts_with("//") || target.starts_with('#') || has_scheme(&target) {
+    if target.starts_with("//") || target.starts_with('#') || has_scheme(target) {
+        return;
+    }
+    // A mistyped external URL such as `[https://…` is not an archive path.
+    // `://` in a query says nothing about the target.
+    let path = target.split(['?', '#']).next().unwrap_or(target);
+    if path.contains("://") {
         return;
     }
     if target.starts_with('/') {
@@ -1066,7 +1082,7 @@ fn classify_internal_link(arc: &Archive, base: &str, link: &str, f: &mut PerEntr
         f.invalid.push((link.to_string(), "an absolute path link"));
         return;
     }
-    let normalized = normalize_link_target(&target);
+    let normalized = normalize_link_target(target);
     let stripped = normalized.strip_prefix("./").unwrap_or(normalized);
     if stripped.is_empty() {
         return;
@@ -1342,11 +1358,12 @@ fn extract_link_targets(html: &str) -> Vec<(&'static str, &str)> {
     let mut rest = html;
     while let Some(open) = rest.find('<') {
         rest = &rest[open + 1..];
-        if let Some(comment) = rest.strip_prefix("!--") {
-            let Some(end) = comment.find("-->") else {
+        if rest.starts_with("!--") {
+            // The opening dashes may close it as well: `<!-->` is empty.
+            let Some(end) = rest[1..].find("-->") else {
                 break;
             };
-            rest = &comment[end + 3..];
+            rest = &rest[1 + end + 3..];
             continue;
         }
         if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {

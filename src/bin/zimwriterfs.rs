@@ -333,7 +333,7 @@ fn split_flag(a: &str) -> (&str, Option<&str>) {
 
 fn print_help() {
     println!(
-        "Usage: zimwriterfs [mandatory arguments] [optional arguments] HTML_DIR ZIM_FILE\n\nMandatory:\n  -w/--welcome PATH      main HTML page (relative to HTML_DIR)\n  -I/--illustration PATH 48×48 PNG illustration (relative)\n  -l/--language LANG     ISO639-3 language code (e.g. eng)\n  -n/--name NAME         version-independent identifier\n  -t/--title TITLE       ZIM title\n  -d/--description TEXT  short description\n  -c/--creator AUTHOR    content creator\n  -p/--publisher PUB     ZIM creator/publisher\n\nOptional:\n  -L/--longDescription TEXT\n  -m/--clusterSize KB    cluster size in KiB (default 2048)\n  --compression-level N  zstd compression level (1..=22)\n  -J/--threads N         rayon thread-pool size (default num_cpus)\n  --cluster-by STRATEGY  how items share clusters: single|mime|extension|path (default single)\n  --max-memory MB        soft cap on queued input and on compression backlog, in MiB (default 0: no cap)\n  -x/--inflateHtml       gunzip *.html files before packing\n  -j/--withoutFTIndex    don't build the fulltext index (title index still built)\n  --without-indexes      don't build the fulltext or title index\n  --xapianbuilder-path P override $PATH lookup of xapianbuilder helper\n  -r/--redirects PATH    TSV file: url\\ttitle\\ttarget_url\n  -a/--tags TAGS         semicolon-separated tags\n  -e/--source URL        source URL\n  -o/--flavour NAME      content flavour\n  -s/--scraper NAME      scraper tool name+version\n  --skip-libmagic-check  ignore libmagic; use file-extension mime detection (default in zimru)\n  -v/--verbose           print processing details\n  -V/--version           print version\n"
+        "Usage: zimwriterfs [mandatory arguments] [optional arguments] HTML_DIR ZIM_FILE\n\nMandatory:\n  -w/--welcome PATH      main HTML page (relative to HTML_DIR)\n  -I/--illustration PATH 48×48 PNG illustration (relative)\n  -l/--language LANG     ISO639-3 language code (e.g. eng)\n  -n/--name NAME         version-independent identifier\n  -t/--title TITLE       ZIM title\n  -d/--description TEXT  short description\n  -c/--creator AUTHOR    content creator\n  -p/--publisher PUB     ZIM creator/publisher\n\nOptional:\n  -L/--longDescription TEXT\n  -m/--clusterSize KB    cluster size in KiB (default 2048)\n  --compression-level N  zstd compression level (1..=22, or 0 for the codec default)\n  -J/--threads N         rayon thread-pool size (default num_cpus)\n  --cluster-by STRATEGY  how items share clusters: single|mime|extension|path (default single)\n  --max-memory MB        soft cap on queued input and on compression backlog, in MiB (default 0: no cap)\n  -x/--inflateHtml       gunzip *.html files before packing\n  -j/--withoutFTIndex    don't build the fulltext index (title index still built)\n  --without-indexes      don't build the fulltext or title index\n  --xapianbuilder-path P override $PATH lookup of xapianbuilder helper\n  -r/--redirects PATH    TSV file: url\\ttitle\\ttarget_url\n  -a/--tags TAGS         semicolon-separated tags\n  -e/--source URL        source URL\n  -o/--flavour NAME      content flavour\n  -s/--scraper NAME      scraper tool name+version\n  --skip-libmagic-check  ignore libmagic; use file-extension mime detection (default in zimru)\n  -v/--verbose           print processing details\n  -V/--version           print version\n"
     );
 }
 
@@ -1047,15 +1047,25 @@ fn sniff_mime(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(b"\x1f\x8b") {
         return Some("application/gzip");
     }
-    // Text-ish sniff over the first KB.
+    // Text-ish sniff over the first KB. A NUL means binary, even when readable
+    // text follows, as in a tar file whose first member is a web page.
     let window = &head[..head.len().min(1024)];
+    if window.contains(&0) {
+        return None;
+    }
     let text = String::from_utf8_lossy(window);
     let lower = text.to_ascii_lowercase();
     let trimmed = lower.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    // Not `<header>`.
+    let has_tag = |tag: &str| {
+        trimmed.match_indices(tag).any(|(at, _)| {
+            trimmed[at + tag.len()..]
+                .starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+        })
+    };
     if trimmed.starts_with("<!doctype html")
         || trimmed.starts_with("<html")
-        || lower.contains("<head")
-        || lower.contains("<body")
+        || trimmed.starts_with('<') && (has_tag("<head") || has_tag("<body"))
     {
         return Some("text/html");
     }
@@ -1075,7 +1085,7 @@ fn sniff_mime(head: &[u8]) -> Option<&'static str> {
         // A multibyte char split at the window edge is fine.
         Err(e) => e.error_len().is_none(),
     };
-    if !window.is_empty() && !window.contains(&0) && utf8_ok {
+    if !window.is_empty() && utf8_ok {
         return Some("text/plain");
     }
     None

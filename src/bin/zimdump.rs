@@ -216,7 +216,7 @@ impl<'a> Scope<'a> {
     /// the default is every namespace, under qualified paths.
     fn new(archive: &'a Archive, requested: Option<u8>) -> Self {
         let namespace = match requested {
-            Some(ns) => Some(namespaces::effective_namespace(archive, ns)),
+            Some(ns) => Some(ns),
             None if namespaces::is_legacy(archive) => None,
             None => Some(NS_CONTENT_NEW),
         };
@@ -312,7 +312,14 @@ fn print_list_entry(
     if e.is_redirect() {
         println!("* type:           redirect");
         if let Ok(target) = e.get_redirect_entry() {
-            println!("* redirect index: {}", scope.index_of(&target)?);
+            // A target outside the scope has no `--idx` here; its archive-wide
+            // index cannot be mistaken for one.
+            let index = if scope.range()?.contains(&target.index()) {
+                scope.index_of(&target)?
+            } else {
+                target.index()
+            };
+            println!("* redirect index: {index}");
         }
     } else if let Ok(item) = e.get_item(false) {
         println!("* type:           item");

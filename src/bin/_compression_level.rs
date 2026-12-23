@@ -5,7 +5,7 @@ use zimru::Compression;
 /// writer itself would silently clamp them.
 pub fn validate(compression: Compression, level: i32) -> Result<(), String> {
     let (name, range) = match compression {
-        Compression::Zstd => ("zstd", 1..=22),
+        Compression::Zstd => ("zstd", 0..=22), // 0 is the codec default
         Compression::Xz => ("xz", 0..=9),
         Compression::None => return Ok(()), // nothing to tune
     };
