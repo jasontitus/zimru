@@ -144,8 +144,9 @@ enum zimru_error_code_t
   zimru_error_code_t_ChecksumMismatch = 14,
   zimru_error_code_t_NotAnItem = 15,
   /**
-   * The call itself was invalid: a NULL or malformed argument, a duplicate
-   * path, or a request the handle cannot serve in its current state.
+   * The call itself was invalid: a NULL or unusable argument, a duplicate
+   * path, or a writer call out of order. Text that is not UTF-8 is
+   * `BadUtf8`, and an unknown compression ID `UnsupportedCompression`.
    */
   zimru_error_code_t_InvalidArgument = 16,
 };
@@ -883,7 +884,8 @@ bool zimru_creator_write_to(struct zimru_creator_t *c,
  *   so far is kept, so the call can be repeated with another path.
  * * Already in streaming mode → `*err` set, returns `false`.
  * * Writing the buffered work fails → `*err` set, returns `false`. This ends
- *   the build: later calls fail with the same cause, and only `free` is useful.
+ *   the build: later add and finish calls report the same cause, and only
+ *   `free` is useful.
  */
 
 bool zimru_creator_start_writing(struct zimru_creator_t *c,
@@ -957,7 +959,8 @@ bool zimru_creator_begin_item(struct zimru_creator_t *c,
  * The chunks must add up to `exact_size`: a chunk beyond it is refused by
  * [`zimru_creator_item_chunk`], and [`zimru_creator_end_item`] refuses an
  * item that is still short. Other errors are as for
- * [`zimru_creator_begin_item`].
+ * [`zimru_creator_begin_item`]. Failing to prepare the scratch file for a
+ * large item also ends the build; only `free` is useful then.
  */
 
 bool zimru_creator_begin_item_exact(struct zimru_creator_t *c,

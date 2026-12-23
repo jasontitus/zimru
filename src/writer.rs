@@ -718,10 +718,18 @@ impl Creator {
         self.stream.is_some()
     }
 
-    /// The path given to [`Creator::start_writing`], once it has succeeded.
-    #[cfg(feature = "cffi")]
-    pub(crate) fn streaming_path(&self) -> Option<&Path> {
-        self.stream.as_ref().map(|s| s.output_path.as_path())
+    /// Refuse a `write_to` path other than the one already being written.
+    pub(crate) fn check_output_path(&self, path: &Path) -> Result<()> {
+        match &self.stream {
+            Some(stream) if stream.output_path != std::path::absolute(path)? => {
+                Err(invalid_input(format!(
+                    "write_to({}) after start_writing({})",
+                    path.display(),
+                    stream.output_path.display()
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     #[track_caller]
@@ -763,11 +771,10 @@ impl Creator {
         validate_article(namespace.unwrap_or(b'C'), &path, &title, &mimetype)?;
         self.check_entry_key(namespace.unwrap_or(b'C'), &path)?;
         let key = Self::entry_key_digest(namespace.unwrap_or(b'C'), &path);
-        let s = self.stream.as_mut().ok_or_else(|| {
-            Error::Io(std::io::Error::other(
-                "begin_chunked_item before start_writing",
-            ))
-        })?;
+        let s = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| invalid_input("begin_chunked_item before start_writing"))?;
         s.begin_chunked_item(
             ChunkedMeta {
                 namespace,
@@ -786,22 +793,20 @@ impl Creator {
     /// [`Creator::begin_chunked_item`].
     #[doc(hidden)]
     pub fn chunked_item_chunk(&mut self, chunk: &[u8]) -> Result<()> {
-        let s = self.stream.as_mut().ok_or_else(|| {
-            Error::Io(std::io::Error::other(
-                "chunked_item_chunk before start_writing",
-            ))
-        })?;
+        let s = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| invalid_input("chunked_item_chunk before start_writing"))?;
         s.chunked_item_chunk(chunk)
     }
 
     /// Finalise the in-flight chunked item.
     #[doc(hidden)]
     pub fn end_chunked_item(&mut self) -> Result<()> {
-        let s = self.stream.as_mut().ok_or_else(|| {
-            Error::Io(std::io::Error::other(
-                "end_chunked_item before start_writing",
-            ))
-        })?;
+        let s = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| invalid_input("end_chunked_item before start_writing"))?;
         s.end_chunked_item()
     }
 
@@ -827,9 +832,7 @@ impl Creator {
         size_hint: Option<usize>,
     ) -> Result<ItemBuilder<'_>> {
         if self.stream.is_none() {
-            return Err(Error::Io(std::io::Error::other(
-                "begin_item requires start_writing first",
-            )));
+            return Err(invalid_input("begin_item requires start_writing first"));
         }
         let path = path.into();
         let title = title.into();
@@ -1079,14 +1082,8 @@ impl Creator {
     ///   [`Creator::finish_writing`] for production builds where
     ///   memory matters.
     pub fn write_to(mut self, path: impl AsRef<Path>) -> Result<()> {
-        if let Some(stream) = &self.stream {
-            if stream.output_path != path.as_ref() {
-                return Err(invalid_input(format!(
-                    "write_to({}) after start_writing({})",
-                    path.as_ref().display(),
-                    stream.output_path.display()
-                )));
-            }
+        self.check_output_path(path.as_ref())?;
+        if self.is_streaming() {
             return self.finish_writing();
         }
         self.start_writing(path)?;
@@ -1101,10 +1098,9 @@ impl Creator {
     /// fails, the buffered work and main page are preserved for another path.
     /// A failure after draining begins ends this build.
     pub fn start_writing(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        if self.stream.is_some() {
-            return Err(Error::Io(std::io::Error::other(
-                "Creator::start_writing called twice",
-            )));
+        if let Some(stream) = &self.stream {
+            stream.ensure_writable()?;
+            return Err(invalid_input("Creator::start_writing called twice"));
         }
         let stream = Streamer::open(
             path.as_ref(),
@@ -1136,11 +1132,10 @@ impl Creator {
     /// dirents, write the mime list at offset 80, write the final
     /// header, compute the MD5 trailer. Consumes the Creator.
     pub fn finish_writing(mut self) -> Result<()> {
-        let s = self.stream.take().ok_or_else(|| {
-            Error::Io(std::io::Error::other(
-                "Creator::finish_writing called before start_writing",
-            ))
-        })?;
+        let s = self
+            .stream
+            .take()
+            .ok_or_else(|| invalid_input("Creator::finish_writing called before start_writing"))?;
         s.finalize()
     }
 }
@@ -1387,6 +1382,7 @@ struct Streamer {
     /// Message of the error that ended this build, if one has.
     failure: Option<String>,
     file_pos: u64,
+    /// Absolute, so that a later change of working directory has no effect.
     output_path: std::path::PathBuf,
 
     compression: Compression,
@@ -1772,7 +1768,7 @@ impl Streamer {
             staged_temp: Some(temp_path),
             failure: None,
             file_pos: HEADER_SIZE as u64 + MIME_LIST_RESERVE as u64,
-            output_path: path.to_path_buf(),
+            output_path: std::path::absolute(path)?,
             compression,
             compression_level,
             cluster_size_target,
@@ -1809,9 +1805,9 @@ impl Streamer {
     fn begin_chunked_item(&mut self, meta: ChunkedMeta, expected_size: Option<u64>) -> Result<()> {
         self.ensure_writable()?;
         if self.in_flight.is_some() {
-            return Err(Error::Io(std::io::Error::other(
+            return Err(invalid_input(
                 "begin_chunked_item: another chunked item is already in flight",
-            )));
+            ));
         }
         validate_article(
             meta.namespace.unwrap_or(b'C'),
@@ -1943,9 +1939,7 @@ impl Streamer {
     fn chunked_item_chunk(&mut self, chunk: &[u8]) -> Result<()> {
         self.ensure_writable()?;
         match self.in_flight.as_mut() {
-            None => Err(Error::Io(std::io::Error::other(
-                "chunked_item_chunk: no item in flight",
-            ))),
+            None => Err(invalid_input("chunked_item_chunk: no item in flight")),
             Some(ChunkedInFlight::Buffered {
                 content,
                 expected_size,
@@ -2038,11 +2032,7 @@ impl Streamer {
             }
         }
         let (meta, file, scratch_offset, cluster_idx, mime_idx) = match self.in_flight.take() {
-            None => {
-                return Err(Error::Io(std::io::Error::other(
-                    "end_chunked_item: no item in flight",
-                )))
-            }
+            None => return Err(invalid_input("end_chunked_item: no item in flight")),
             Some(ChunkedInFlight::Buffered { meta, content, .. }) => {
                 let result = self.push_item(Item {
                     path: meta.path,
@@ -2332,9 +2322,7 @@ impl Streamer {
         // cluster_offsets slot would stay at its placeholder 0 —
         // refuse to finalize into a silently-corrupt archive.
         if self.in_flight.is_some() {
-            return Err(Error::Io(std::io::Error::other(
-                "finish_writing: a chunked item is still in flight (begin_chunked_item without end_chunked_item)",
-            )));
+            return Err(invalid_input("finish_writing: a chunked item is still in flight (begin_chunked_item without end_chunked_item)"));
         }
         // 1. Funnel buffered metadata + illustrations through the
         //    same bin-packing path as items so they share clusters
@@ -3237,7 +3225,13 @@ mod tests {
         let mut creator = Creator::new();
         creator.start_writing(&started).unwrap();
         creator.add_item(Item::text("home", "Home", "body"));
-        creator.write_to(&started).unwrap();
+        // Another spelling of the same path is accepted.
+        let respelled = started
+            .parent()
+            .unwrap()
+            .join(".")
+            .join(started.file_name().unwrap());
+        creator.write_to(respelled).unwrap();
         assert_eq!(
             crate::Archive::open(&started)
                 .unwrap()

@@ -1028,4 +1028,43 @@ mod tests {
             assert!(keys.contains(&c"Title"), "got {keys:?}");
         }
     }
+    #[test]
+    fn an_oversized_metadata_record_does_not_hide_the_others() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut creator = Creator::new();
+        creator.set_compression(crate::Compression::None);
+        creator.add_item(Item::text("big", "", vec![b'M'; 100_000]));
+        creator.add_metadata("Creator", "c");
+        creator.add_metadata("Title", "t");
+        creator.write_to(file.path()).unwrap();
+        // Point one metadata record into a body with no terminator in reach.
+        let mut bytes = std::fs::read(file.path()).unwrap();
+        let archive = Archive::open(file.path()).unwrap();
+        let index = archive.entry_by_ns_path(b'M', "Creator").unwrap().index() as usize;
+        let item = archive.get_entry_by_path("big").unwrap();
+        let body = item.get_item(true).unwrap();
+        let body = archive
+            .blob_direct_access(body.cluster_index(), body.blob_index())
+            .unwrap();
+        let pointers = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+        bytes[pointers + 8 * index..][..8].copy_from_slice(&body.file_offset.to_le_bytes());
+        let length = bytes.len() as u64;
+        let input = Arc::new(Flaky {
+            bytes,
+            failing: AtomicBool::new(false),
+        });
+        let limits = crate::ArchiveLimits {
+            max_metadata_record_bytes: 4096,
+            ..Default::default()
+        };
+        let archive = zimru_archive_t {
+            inner: Archive::from_positioned(input, length, limits).unwrap(),
+            metadata_values: Default::default(),
+            metadata_keys: Default::default(),
+        };
+        let readable = archive.inner.get_metadata_keys().len();
+        assert!(readable > 0);
+        let count = unsafe { zimru_archive_metadata_keys_count(&archive) };
+        assert_eq!(count, readable);
+    }
 }

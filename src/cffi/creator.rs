@@ -81,9 +81,7 @@ unsafe fn inner_mut(c: *mut zimru_creator_t, err: *mut *mut zimru_error_t) -> *m
         None => {
             set_err(
                 err,
-                crate::Error::Io(std::io::Error::other(
-                    "zimru_creator: already finalized — call free, not set/add",
-                )),
+                invalid_argument("zimru_creator: already finalized — call free, not set/add"),
             );
             std::ptr::null_mut()
         }
@@ -550,24 +548,14 @@ pub unsafe extern "C" fn zimru_creator_write_to(
             return false;
         };
         let path = std::path::PathBuf::from(path_str);
-        if let Some(started) = (*c).inner.as_ref().and_then(Creator::streaming_path) {
-            if started != path {
-                set_err(
-                    err,
-                    invalid_argument(format!(
-                        "zimru_creator_write_to: already writing to {}",
-                        started.display()
-                    )),
-                );
-                return false;
-            }
+        if let Some(Err(e)) = (*c).inner.as_ref().map(|i| i.check_output_path(&path)) {
+            set_err(err, e);
+            return false;
         }
         let Some(creator) = (*c).inner.take() else {
             set_err(
                 err,
-                crate::Error::Io(std::io::Error::other(
-                    "zimru_creator: already finalized — call free, not write_to",
-                )),
+                invalid_argument("zimru_creator: already finalized — call free, not write_to"),
             );
             return false;
         };
@@ -606,7 +594,8 @@ pub unsafe extern "C" fn zimru_creator_write_to(
 ///   so far is kept, so the call can be repeated with another path.
 /// * Already in streaming mode → `*err` set, returns `false`.
 /// * Writing the buffered work fails → `*err` set, returns `false`. This ends
-///   the build: later calls fail with the same cause, and only `free` is useful.
+///   the build: later add and finish calls report the same cause, and only
+///   `free` is useful.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_creator_start_writing(
     c: *mut zimru_creator_t,
@@ -660,18 +649,16 @@ pub unsafe extern "C" fn zimru_creator_finish_writing(
         let Some(creator) = (*c).inner.as_ref() else {
             set_err(
                 err,
-                crate::Error::Io(std::io::Error::other(
+                invalid_argument(
                     "zimru_creator: already finalized — call free, not finish_writing",
-                )),
+                ),
             );
             return false;
         };
         if !creator.is_streaming() {
             set_err(
                 err,
-                crate::Error::Io(std::io::Error::other(
-                    "zimru_creator: finish_writing called before start_writing",
-                )),
+                invalid_argument("zimru_creator: finish_writing called before start_writing"),
             );
             return false;
         }
@@ -735,7 +722,8 @@ pub unsafe extern "C" fn zimru_creator_begin_item(
 /// The chunks must add up to `exact_size`: a chunk beyond it is refused by
 /// [`zimru_creator_item_chunk`], and [`zimru_creator_end_item`] refuses an
 /// item that is still short. Other errors are as for
-/// [`zimru_creator_begin_item`].
+/// [`zimru_creator_begin_item`]. Failing to prepare the scratch file for a
+/// large item also ends the build; only `free` is useful then.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_creator_begin_item_exact(
     c: *mut zimru_creator_t,
@@ -982,7 +970,9 @@ mod tests {
         unsafe {
             let c = zimru_creator_new();
             assert!(!zimru_creator_finish_writing(c, &mut err));
-            assert!(take(&mut err).1.contains("before start_writing"));
+            let (code, message) = take(&mut err);
+            assert_eq!(code, zimru_error_code_t::InvalidArgument as i32);
+            assert!(message.contains("before start_writing"), "got {message}");
             // Two types that each fit the MIME table, but not together.
             for name in ["a", "b"] {
                 let mime = CString::new(format!("text/{}", name.repeat(40_000))).unwrap();
@@ -1000,6 +990,8 @@ mod tests {
             }
             assert!(!zimru_creator_start_writing(c, path.as_ptr(), &mut err));
             let cause = take(&mut err).1;
+            assert!(!zimru_creator_start_writing(c, path.as_ptr(), &mut err));
+            assert!(take(&mut err).1.contains(&cause));
             assert!(!zimru_creator_finish_writing(c, &mut err));
             let later = take(&mut err).1;
             assert!(later.contains(&cause), "{later:?} lacks {cause:?}");

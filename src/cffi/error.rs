@@ -31,8 +31,9 @@ pub enum zimru_error_code_t {
     BadMimeIndex = 13,
     ChecksumMismatch = 14,
     NotAnItem = 15,
-    /// The call itself was invalid: a NULL or malformed argument, a duplicate
-    /// path, or a request the handle cannot serve in its current state.
+    /// The call itself was invalid: a NULL or unusable argument, a duplicate
+    /// path, or a writer call out of order. Text that is not UTF-8 is
+    /// `BadUtf8`, and an unknown compression ID `UnsupportedCompression`.
     InvalidArgument = 16,
 }
 

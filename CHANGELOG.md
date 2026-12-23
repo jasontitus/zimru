@@ -49,8 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Arc<Vec<u8>>`; `get_bytes`, `Item::bytes` and `Item::text` read
   uncompressed items directly from the file.
 - `writer` / `cffi`: `Streamer::finalize` streams tables through a bounded
-  `BufWriter` instead of a single contiguous `Vec<u8>`, and `cffi::creator`
-  propagates item size hints so C callers can use streaming compression.
+  `BufWriter` instead of a single contiguous `Vec<u8>`, and
+  `zimru_creator_begin_item_exact` gives C callers streaming compression for
+  large items of known size.
 - `cli` / `build`: `zimwriterfs`, `zimrecreate`, and `zimru` reject invalid
   numeric flags with exit code 2; `zimcheck -W` enforces its worker pool;
   `zimwriterfs`/`zimrecreate` fail closed when an explicit `xapianbuilder`
@@ -88,16 +89,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tests/benchmark_harnesses.rs` fault-injects stub upstream tools.
 
 ### Changed
-- C ABI: `zimru_error_code_t_InvalidArgument` (16) reports NULL or malformed
-  arguments, duplicate paths and calls that cannot apply in the handle's
-  state. These previously reported `EntryNotFound` or `Io`.
+- C ABI: `zimru_error_code_t_InvalidArgument` (16) reports NULL or unusable
+  arguments, duplicate paths and writer calls out of order. These previously
+  reported `EntryNotFound` or `Io`.
 - `writer`: `set_compression`, `set_compression_level` and
   `set_cluster_size_target` panic after `start_writing`, like the other
   settings it fixes, instead of doing nothing; the C ABI returns an error.
   `set_uuid` now takes effect until the archive is finished.
 - `writer`: `write_to(path)` after `start_writing(other)` is an error; it used
   to ignore `path` and report success. A call after a failed build reports the
-  original failure.
+  original failure. A relative output path is resolved when writing starts,
+  so changing the working directory during a build has no effect.
 - `zimrecreate`: reads source content grouped by cluster.
 - `zimdump dump`: deterministic shallow-wins collision policy.
 - `README` and inline code docs refreshed to match the current writer/tooling.
@@ -141,9 +143,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cluster`: Zstandard frames made of many tiny blocks no longer zero-fill up
   to 128 KiB per block, so such a cluster cannot cost far more CPU than its
   size suggests.
-- `reader`: article and media counts read two fields per entry, a missing
-  title is looked for only within its namespace, and full scans no longer
-  occupy the page slots reserved for lookups.
+- `reader`: article and media counts read two fields per entry, so they no
+  longer fail on a content record with unreadable strings. A missing title is
+  looked for only within its namespace. Neither occupies the page slots
+  reserved for lookups.
 - `Archive::blob_direct_access` (and the C ABI's `zimru_item_direct_access`
   / `zimru_item_warmup`) answers from the on-disk offset table instead of
   decoding and caching the whole cluster — warming a multi-GB uncompressed
