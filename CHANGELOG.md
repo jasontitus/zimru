@@ -43,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `github-actions`.
 
 ### Added
+- `archive`: `Archive::cluster_blob_sizes` returns the size of every item in a
+  cluster and, except with XZ compression, decodes only the start of it.
 - `zimcheck -Q`/`--quick` reports at most one dangling target and one external
   link per entry.
 - `archive`: `Archive::from_positioned` reads any `PositionedInput`, such as an
@@ -107,7 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     starts with `_`.
   - `zimcheck -0` accepts empty support files (`-/…`) of legacy archives.
   - Messages and JSON entries of `-C`, `-F`, `-L`, `-M`, `-P` and `-R` match, and
-    duplicates are paired with the first copy.
+    duplicates are paired with the copy stored first.
   - `zimdump list` with `--idx` or `--url` always prints details; `info` always
     prints a favicon line; `--ns=A` means content on modern archives in every
     subcommand; a missing entry prints `Entry not found` and exits with 255
@@ -201,8 +203,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the metadata count is O(log n).
 
 ### Fixed
+- `zimdump list --details` reads the sizes of a cluster once, not once per item
+  in it, and `zimcheck -U` looks links up in memory. `zimcheck` no longer keeps
+  a record of every article without findings. On an archive of 3.1 GB with
+  743,000 entries, the listing went from 23 minutes to 7 seconds and `-U` from
+  170 to 26 seconds; `-U` needs less than a third of the memory.
 - `reader`: redirect chains of more than 16 hops are followed, up to 1024.
-- `zimdump dump`: one redirect to a missing entry no longer stops the export.
+- `zimdump dump`: one redirect to a missing entry no longer stops the export, and
+  entries with file names of more than 255 bytes are saved under a shortened name
+  instead of being left out. An unwritable stderr no longer stops it either.
 - `zimwriterfs`: `.vtt` subtitles are stored as `text/vtt`, not `text/plain`.
 - `zimrecreate`: a title with a line break or another control character, which
   the official `zimwriterfs` writes, no longer makes it refuse the archive.

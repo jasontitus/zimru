@@ -29,6 +29,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -628,14 +629,14 @@ fn run_checks(file: &str, arc: &Archive, o: &Opts) -> Report {
     // phase's findings inline before moving to the next header.
     if wanted.empty || wanted.redundant || wanted.internal || wanted.external {
         report.add_info("Verifying Articles' content...");
-        let findings = scan_content(arc, wanted);
-        emit_per_entry_findings(&findings, &mut report, o.quick);
+        let scan = scan_content(arc, wanted);
+        emit_per_entry_findings(&scan.findings, &mut report, o.quick);
         if wanted.redundant {
             report.add_info("Searching for redundant articles...");
             report
                 .lines
                 .push("  Verifying Similar Articles for redundancies...".to_string());
-            emit_redundant(&findings, &mut report);
+            emit_redundant(arc, scan.payloads, &mut report);
         }
     }
     if o.checks.contains(&Check::Redirect) {
@@ -1020,6 +1021,25 @@ struct Wanted {
     external: bool,
 }
 
+/// The content paths of an archive. Nearly every link of a page leads to one,
+/// and this spares it a search of the directory on disk. A 64-bit digest with a
+/// random key stands for each path: large archives hold tens of millions.
+#[derive(Default)]
+struct PathSet {
+    hasher: RandomState,
+    digests: HashSet<u64>,
+}
+
+impl PathSet {
+    fn insert(&mut self, path: &str) {
+        self.digests.insert(self.hasher.hash_one(path));
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.digests.contains(&self.hasher.hash_one(path))
+    }
+}
+
 /// A single article's findings from the combined content scan.
 #[derive(Default)]
 struct PerEntryFinding {
@@ -1027,8 +1047,6 @@ struct PerEntryFinding {
     path: String,
     is_empty: bool,
     read_error: Option<String>,
-    /// Size and digest of the payload, for the redundancy check.
-    payload: Option<(usize, [u8; 16])>,
     /// Number of links without a target. There is no flag of its own for
     /// these: they are counted along with the internal links.
     empty_links: usize,
@@ -1041,14 +1059,41 @@ struct PerEntryFinding {
     external: Vec<String>,
 }
 
+impl PerEntryFinding {
+    fn is_clean(&self) -> bool {
+        !self.is_empty
+            && self.read_error.is_none()
+            && self.empty_links == 0
+            && self.dangling.is_empty()
+            && self.invalid.is_empty()
+            && self.external.is_empty()
+    }
+}
+
+/// What the redundancy check remembers of an article.
+struct Payload {
+    size: usize,
+    digest: [u8; 16],
+    cluster: u32,
+    url_index: u32,
+}
+
+/// Results of the content scan. Archives hold millions of entries, so the
+/// articles without findings leave no more than a [`Payload`].
+#[derive(Default)]
+struct Scan {
+    findings: Vec<PerEntryFinding>,
+    payloads: Vec<Payload>,
+}
+
 /// One pass over every content article that runs all of empty / redundant
 /// / internal-URL / external-URL checks together, parallelizing by cluster.
 ///
 /// Each worker decompresses one cluster (without going through the archive's
-/// shared cache), then iterates its blobs. Per-cluster results are returned
-/// to the caller, which sorts them into URL-pointer order so the emitted
-/// report is deterministic and matches upstream's article ordering.
-fn scan_content(arc: &Archive, wanted: Wanted) -> Vec<PerEntryFinding> {
+/// shared cache), then iterates its blobs. The findings are then sorted into
+/// URL-pointer order, so that the report is deterministic and matches upstream's
+/// article ordering.
+fn scan_content(arc: &Archive, wanted: Wanted) -> Scan {
     // (cluster_index, blob_index, dirent metadata, url-pointer index)
     struct BlobRef {
         url_index: u32,
@@ -1060,6 +1105,7 @@ fn scan_content(arc: &Archive, wanted: Wanted) -> Vec<PerEntryFinding> {
     let mime_list = arc.mime_list();
     let mut by_cluster: HashMap<u32, Vec<BlobRef>> = HashMap::new();
     let mut failures = Vec::new();
+    let mut paths = PathSet::default();
     for (index, entry) in arc.iter_by_path().enumerate() {
         let e = match entry {
             Ok(entry) => entry,
@@ -1073,7 +1119,13 @@ fn scan_content(arc: &Archive, wanted: Wanted) -> Vec<PerEntryFinding> {
                 continue;
             }
         };
-        if e.is_redirect() || !namespaces::is_content(arc, e.namespace()) {
+        if !namespaces::is_content(arc, e.namespace()) {
+            continue;
+        }
+        if wanted.internal {
+            paths.insert(&namespaces::entry_path(arc, &e));
+        }
+        if e.is_redirect() {
             continue;
         }
         // Borrow the dirent (cloning it would copy url + title Strings
@@ -1115,16 +1167,15 @@ fn scan_content(arc: &Archive, wanted: Wanted) -> Vec<PerEntryFinding> {
         k
     };
 
-    // Parallel work across clusters. Each cluster's findings come back as a
-    // Vec<PerEntryFinding> in url-pointer order.
-    let findings: Vec<PerEntryFinding> = cluster_keys
+    // Parallel work across clusters.
+    let mut scan = cluster_keys
         .par_iter()
         .map(|&cidx| {
             let blobs = by_cluster.get(&cidx).expect("cluster present");
             let cluster = match arc.cluster_uncached(cidx) {
                 Ok(c) => c,
                 Err(error) => {
-                    return blobs
+                    let findings = blobs
                         .iter()
                         .map(|b| PerEntryFinding {
                             url_index: b.url_index,
@@ -1133,26 +1184,35 @@ fn scan_content(arc: &Archive, wanted: Wanted) -> Vec<PerEntryFinding> {
                             ..Default::default()
                         })
                         .collect();
+                    return Scan {
+                        findings,
+                        payloads: Vec::new(),
+                    };
                 }
             };
-            let mut out = Vec::with_capacity(blobs.len());
+            let mut out = Scan::default();
             for b in blobs {
                 let mut f = PerEntryFinding {
                     url_index: b.url_index,
-                    path: b.path.clone(),
                     ..Default::default()
                 };
                 let bytes = match cluster.blob(b.blob) {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         f.read_error = Some(format!("cluster {cidx}, blob {}: {error}", b.blob));
-                        out.push(f);
+                        f.path.clone_from(&b.path);
+                        out.findings.push(f);
                         continue;
                     }
                 };
                 f.is_empty = wanted.empty && bytes.is_empty() && !b.may_be_empty;
                 if wanted.redundant && !bytes.is_empty() {
-                    f.payload = Some((bytes.len(), md5::compute(bytes).0));
+                    out.payloads.push(Payload {
+                        size: bytes.len(),
+                        digest: md5::compute(bytes).0,
+                        cluster: cidx,
+                        url_index: b.url_index,
+                    });
                 }
                 if (wanted.internal || wanted.external) && b.is_html {
                     // Links are ASCII-delimited, so a page in another encoding
@@ -1169,24 +1229,27 @@ fn scan_content(arc: &Archive, wanted: Wanted) -> Vec<PerEntryFinding> {
                             f.external.push(link.to_string());
                         }
                         if wanted.internal {
-                            classify_internal_link(arc, &b.path, &link, &mut f);
+                            classify_internal_link(arc, &paths, &b.path, &link, &mut f);
                         }
                     }
                 }
-                out.push(f);
+                if !f.is_clean() {
+                    f.path.clone_from(&b.path);
+                    out.findings.push(f);
+                }
             }
             out
         })
-        .reduce(Vec::new, |mut acc, mut v| {
-            acc.append(&mut v);
+        .reduce(Scan::default, |mut acc, mut part| {
+            acc.findings.append(&mut part.findings);
+            acc.payloads.append(&mut part.payloads);
             acc
         });
 
     // Aggregate in url-pointer order so the report is deterministic.
-    let mut findings = findings;
-    findings.append(&mut failures);
-    findings.sort_by_key(|f| f.url_index);
-    findings
+    scan.findings.append(&mut failures);
+    scan.findings.sort_by_key(|f| f.url_index);
+    scan
 }
 
 /// Drop what a browser ignores in a URL: surrounding white space, and line
@@ -1210,7 +1273,13 @@ fn is_external(url: &str) -> bool {
 
 /// Classify one non-empty link from article `base`, a qualified path, as an
 /// invalid link, a dangling in-archive link, or fine.
-fn classify_internal_link(arc: &Archive, base: &str, link: &str, f: &mut PerEntryFinding) {
+fn classify_internal_link(
+    arc: &Archive,
+    paths: &PathSet,
+    base: &str,
+    link: &str,
+    f: &mut PerEntryFinding,
+) {
     // Protocol-relative (`//host/x`) and scheme'd (`mailto:`, `data:`, …)
     // links leave the archive; a bare `#frag` or `?query` stays on the page.
     if link.starts_with("//") || link.starts_with(['#', '?']) || has_scheme(link) {
@@ -1226,7 +1295,7 @@ fn classify_internal_link(arc: &Archive, base: &str, link: &str, f: &mut PerEntr
         f.invalid.push((link.to_string(), "out of bounds"));
         return;
     };
-    if namespaces::find_content(arc, &resolved).is_err() {
+    if !paths.contains(&resolved) && namespaces::find_content(arc, &resolved).is_err() {
         f.dangling.push((link.to_string(), resolved));
     }
 }
@@ -1331,28 +1400,29 @@ fn emit_per_entry_findings(findings: &[PerEntryFinding], report: &mut Report, qu
 }
 
 /// Report every article whose payload repeats that of an earlier one, paired
-/// with the first article that has it.
-fn emit_redundant(findings: &[PerEntryFinding], report: &mut Report) {
-    let mut groups: Vec<(usize, Vec<&str>)> = Vec::new();
-    let mut by_payload: HashMap<(usize, [u8; 16]), usize> = HashMap::new();
-    for f in findings {
-        let Some(payload) = f.payload else { continue };
-        let group = *by_payload.entry(payload).or_insert_with(|| {
-            groups.push((payload.0, Vec::new()));
-            groups.len() - 1
-        });
-        groups[group].1.push(&f.path);
-    }
-    // Upstream reports small payloads first.
-    groups.sort_by_key(|(size, _)| *size);
-    for (_, paths) in &groups {
-        for path in &paths[1..] {
+/// with the first article that has it. As upstream, articles count in the
+/// order of their clusters, and by path within one.
+fn emit_redundant(arc: &Archive, mut payloads: Vec<Payload>, report: &mut Report) {
+    payloads.sort_unstable_by_key(|p| (p.size, p.digest, p.cluster, p.url_index));
+    let mut groups: Vec<&[Payload]> = payloads
+        .chunk_by(|a, b| (a.size, a.digest) == (b.size, b.digest))
+        .filter(|group| group.len() > 1)
+        .collect();
+    groups.sort_by_key(|group| (group[0].size, group[0].cluster, group[0].url_index));
+    let path = |payload: &Payload| match arc.entry_by_url_index(payload.url_index) {
+        Ok(entry) => namespaces::entry_path(arc, &entry),
+        Err(_) => format!("directory entry {}", payload.url_index),
+    };
+    for group in groups {
+        let original = path(&group[0]);
+        for copy in &group[1..] {
+            let copy = path(copy);
             report.add_warning(
                 Check::Redundant,
-                format!("{} and {path}", paths[0]),
+                format!("{original} and {copy}"),
                 JsonExtra::Redundant {
-                    path1: paths[0].to_string(),
-                    path2: path.to_string(),
+                    path1: original.clone(),
+                    path2: copy,
                 },
             );
         }

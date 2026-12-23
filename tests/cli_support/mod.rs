@@ -41,6 +41,8 @@ impl Drop for TempDir {
 
 pub enum Body {
     Blob(Vec<u8>),
+    /// The first blob of a cluster given as stored, info byte included.
+    Cluster(Vec<u8>),
     /// A cluster that claims zstd compression but does not decompress.
     Damaged,
     Redirect(String),
@@ -139,6 +141,7 @@ impl Zim {
                     cluster.extend(data);
                     stored(cluster);
                 }
+                Body::Cluster(bytes) => stored(bytes.clone()),
                 Body::Damaged => stored(b"\x05not a zstd frame".to_vec()),
                 Body::Redirect(target) => dirent.extend(index_of(target).to_le_bytes()),
                 Body::RedirectIndex(index) => dirent.extend(index.to_le_bytes()),

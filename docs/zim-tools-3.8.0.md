@@ -1,9 +1,10 @@
 # Compared with zim-tools 3.8.0
 
 `zimcheck`, `zimdump` and `zimsplit` follow the behavior of zim-tools 3.8.0
-(libzim 9.8.2). The rules were found by running the official binaries on small
-hand-built archives; no upstream source was used. `bench/parity.sh ARCHIVE
-UPSTREAM_DIR` repeats the comparison on an archive of your own.
+(libzim 9.8.2). The rules were found by running the official binaries on
+hand-built archives and on Wikipedia archives of up to 4.6 GB; no upstream source
+was used. `bench/parity.sh ARCHIVE UPSTREAM_DIR` repeats the comparison on an
+archive of your own.
 
 This page lists the known, intended differences. Please report others.
 
@@ -21,15 +22,22 @@ Links are read by the rules of HTML, so some findings differ:
 | `..//..` from `a/b` | the archive root | out of bounds |
 | pages typed `text/html;charset=…` or `text/html;raw=true` | checked | skipped |
 
-On `wikipedia_zh_chemistry_mini_2026-09` upstream also misses 120 of 310 dangling
-links, for a reason not visible from outside; their targets are in no namespace of
-the archive.
+Upstream also misses some dangling links, for a reason not visible from outside.
+In every case the target is in no namespace of the archive:
+
+| Archive | zimru | 3.8.0 |
+| --- | --- | --- |
+| `wikipedia_zh_chemistry_mini_2026-09` (15 MB) | 310 | 190 |
+| `wikipedia_en-simple_all_maxi_2026-09` (3.1 GB) | 43 | 12 |
+| `wikipedia_be_all_maxi_2026-06` (4.6 GB) | 34 | 27 |
 
 Findings show a link with its character references decoded: search a page for
 `caf&eacute;` when the report says `café`.
 
 Other differences:
 
+- `-R` lists the duplicates of small articles first. Upstream's order has no
+  visible rule; the pairs are the same.
 - `-I` also fails on redirect loops. Upstream leaves those to `-L`; `-A` reports
   them either way.
 - The message for a damaged archive says what is damaged. After a failed `-I`
@@ -55,6 +63,12 @@ Other differences:
   metadata, is always a stub unless `--redirect` is given.
 - Redirects to a file that `dump` had to move to `_exceptions/` lead there.
   Upstream links to the original path, where there is no file.
+- When both `20` and `20/20` exist, `20` keeps its place and `20/20` goes to
+  `_exceptions/`. Upstream may move either, and redirects to it then lead nowhere
+  or to the wrong depth.
+- File names of more than 255 bytes are cut as upstream does, but end in `~` and a
+  digest instead of `~1`, `~2`, … Redirects lead to the shortened name; upstream's
+  lead nowhere. A directory name that long makes upstream stop.
 - Usage errors and unreadable files exit with 2. As upstream, a missing entry and
   `show` on a redirect exit with 255.
 - `analyze` is an extension.

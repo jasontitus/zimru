@@ -16,18 +16,22 @@ fn codec_error(err: zstd_rs::Error) -> Error {
 }
 
 pub(crate) fn exact(bytes: &[u8], output_limit: u64) -> Result<Vec<u8>> {
-    decode(bytes, output_limit, None, false)
+    decode(bytes, output_limit, None, false, |_| false)
 }
 
+/// Decode until the region ends, or until `enough` accepts the output so far.
+/// It is asked after every block; whatever follows is then neither decoded nor
+/// verified.
 pub(crate) fn region(
     reader: impl Read,
     size: u64,
     output_limit: u64,
     window_log: Option<u32>,
+    enough: impl Fn(&[u8]) -> bool,
 ) -> Result<Vec<u8>> {
     let capacity = size.min(BLOCK_BYTES as u64 + 3) as usize;
     let input = BufReader::with_capacity(capacity, reader.take(size));
-    decode(input, output_limit, window_log, true)
+    decode(input, output_limit, window_log, true, enough)
 }
 
 fn decode(
@@ -35,6 +39,7 @@ fn decode(
     output_limit: u64,
     window_log: Option<u32>,
     physical: bool,
+    enough: impl Fn(&[u8]) -> bool,
 ) -> Result<Vec<u8>> {
     let mut decoder = Decompressor::new();
     let mut out = Vec::new();
@@ -109,6 +114,9 @@ fn decode(
                     input.read_exact(&mut scratch)?;
                     frame.decode_block(block, &scratch).map_err(codec_error)?;
                 }
+                if enough(frame.output()) {
+                    return Ok(out);
+                }
                 if block.is_last() {
                     break;
                 }
@@ -171,7 +179,10 @@ mod tests {
         assert!(header.content_size.is_none());
         assert_eq!(header.window_size, 1 << 18);
         let len = data.len() as u64;
-        let read = |src: &[u8], max, log| region(ShortReads(src), src.len() as u64, max, Some(log));
+        let read = |src: &[u8], max, log| {
+            let size = src.len() as u64;
+            region(ShortReads(src), size, max, Some(log), |_| false)
+        };
         assert_eq!(read(&encoded, len, 18).unwrap(), data);
         assert!(read(&encoded, len, 17).is_err());
         let mut both = encoded.clone();

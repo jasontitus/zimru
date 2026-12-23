@@ -167,6 +167,127 @@ fn zimdump_redirect_index_is_archive_wide_outside_the_listed_namespace() {
     assert!(list.contains("* redirect index: 3\n"), "{list}");
 }
 
+/// Wikipedia has image names over the usual limit of 255 bytes.
+#[cfg(unix)]
+#[test]
+fn zimdump_shortens_file_names_the_filesystem_refuses() {
+    let dir = TempDir::new();
+    // The cut falls inside a two-byte character for one of these.
+    let names = [
+        "n".repeat(300),
+        "\u{e9}".repeat(200),
+        format!("x{}", "\u{e9}".repeat(200)),
+    ];
+    let mut zim = Zim::modern()
+        .html(&format!("C/{}", "k".repeat(255)), "fits")
+        .html("C/file", "x")
+        .html(&format!("C/file/{}", "e".repeat(260)), "exception")
+        .html(&format!("C/{}/a", "d".repeat(256)), "in a")
+        .html(&format!("C/{}/b", "d".repeat(256)), "in b");
+    for (i, name) in names.iter().enumerate() {
+        zim = zim
+            .html(&format!("C/{name}"), format!("page {i}"))
+            .blob(
+                &format!("C/images/{name}"),
+                "image/png",
+                format!("image {i}"),
+            )
+            .redirect(&format!("C/to-page-{i}"), &format!("C/{name}"))
+            .redirect(&format!("C/to-image-{i}"), &format!("C/images/{name}"));
+    }
+    let zim = saved(&dir, zim);
+    let root = dir.path("out");
+    let target = format!("--dir={}", root.display());
+    succeed(run(ZIMDUMP, &["dump", &target], &zim));
+    let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+    assert_eq!(read(&"k".repeat(255)), "fits");
+    for i in 0..names.len() {
+        assert_eq!(read(&format!("to-image-{i}")), format!("image {i}"));
+        let stub = read(&format!("to-page-{i}"));
+        let (_, url) = stub.split_once("0;url=").unwrap();
+        let url = url.split_once('"').unwrap().0;
+        assert_eq!(read(&percent_decode(url)), format!("page {i}"));
+    }
+    let only_entry = |path: PathBuf| {
+        let entries: Vec<_> = fs::read_dir(path).unwrap().map(|e| e.unwrap()).collect();
+        assert_eq!(entries.len(), 1);
+        entries[0].path()
+    };
+    let exception = only_entry(root.join("_exceptions"));
+    assert_eq!(fs::read_to_string(exception).unwrap(), "exception");
+    // The directory is cut the same way for everything in it.
+    let long = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_str().unwrap().starts_with("ddd"))
+        .unwrap();
+    assert_eq!(fs::read_to_string(long.join("a")).unwrap(), "in a");
+    assert_eq!(fs::read_to_string(long.join("b")).unwrap(), "in b");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn zimdump_exports_even_if_messages_cannot_be_written() {
+    let dir = TempDir::new();
+    let zim = Zim::modern().html("C/a", "one").html("C/a/b", "two");
+    let zim = saved(&dir, zim.add("C/c", "text/plain", Body::Damaged));
+    let root = dir.path("out");
+    let output = Command::new(ZIMDUMP)
+        .arg("dump")
+        .arg(format!("--dir={}", root.display()))
+        .arg(&zim)
+        .stderr(fs::File::create("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2)); // for the damaged entry
+    assert_eq!(fs::read(root.join("_exceptions/a%2fb")).unwrap(), b"two");
+    assert!(root.join("dump_errors.log").exists());
+}
+
+#[cfg(unix)]
+fn percent_decode(url: &str) -> String {
+    let mut out = Vec::new();
+    let mut bytes = url.bytes();
+    while let Some(byte) = bytes.next() {
+        out.push(if byte == b'%' {
+            let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
+            u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap()
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// Sizes are remembered per cluster, but not without bound: here each of a few
+/// entries is in a cluster that claims to hold tens of thousands of others.
+#[test]
+fn zimdump_lists_sizes_despite_huge_offset_tables() {
+    const BLOBS: u32 = 40_000;
+    let dir = TempDir::new();
+    let mut zim = Zim::modern();
+    for size in 1..=5u32 {
+        let table = 4 * (BLOBS + 1);
+        let mut payload = table.to_le_bytes().to_vec();
+        for _ in 0..BLOBS {
+            payload.extend((table + size).to_le_bytes());
+        }
+        payload.extend(vec![b'x'; size as usize]);
+        let mut cluster = vec![5];
+        cluster.extend(zstd::stream::encode_all(&payload[..], 3).unwrap());
+        zim = zim.add(&format!("C/{size}"), "text/plain", Body::Cluster(cluster));
+    }
+    let zim = saved(&dir, zim.add("C/6", "text/plain", Body::Damaged));
+    let list = succeed(run(ZIMDUMP, &["list", "--details"], &zim));
+    let sizes: Vec<_> = list
+        .lines()
+        .filter_map(|line| line.strip_prefix("* item size:"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(sizes, ["1", "2", "3", "4", "5"], "{list}");
+    assert!(list.contains("path: 6\n"), "{list}");
+}
+
 /// Every violation of the metadata rules zim-tools 3.8.0 applies.
 #[test]
 fn zimcheck_validates_metadata_values() {
@@ -340,6 +461,31 @@ fn zimcheck_pairs_duplicates_with_the_first_copy() {
         .filter_map(|line| line.strip_prefix("[WARNING] Redundant Data: "))
         .collect();
     assert_eq!(pairs, ["b and d", "a and c", "a and e"]);
+}
+
+/// Upstream goes by the position in the file, which need not follow the paths.
+#[cfg(feature = "writer")]
+#[test]
+fn zimcheck_takes_the_copy_stored_first_for_the_original() {
+    use zimru::writer::{Creator, Item};
+    let dir = TempDir::new();
+    let zim = dir.path("input.zim");
+    let mut creator = Creator::new();
+    creator.set_cluster_size_target(1);
+    for path in ["m", "z", "a"] {
+        creator.add_item(Item::html(path, path, "same"));
+    }
+    creator.write_to(&zim).unwrap();
+    let archive = zimru::Archive::open(&zim).unwrap();
+    let cluster = |path| archive.get_item(path).unwrap().cluster_index();
+    assert!(cluster("m") < cluster("z") && cluster("z") < cluster("a"));
+    let report = succeed(run(ZIMCHECK, &["-R"], &zim));
+    let pairs: Vec<_> = report
+        .lines()
+        .filter(|l| l.contains("Redundant Data: "))
+        .collect();
+    let line = |copy| format!("[WARNING] Redundant Data: m and {copy}");
+    assert_eq!(pairs, [line("z"), line("a")]);
 }
 
 #[test]
