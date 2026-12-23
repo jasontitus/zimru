@@ -66,3 +66,9 @@ const _: () = {
     require_send_sync::<zimru_blob_t>();
     require_send_sync::<zimru_error_t>();
 };
+
+// Writer calls need serializing, but may come from different threads.
+const _: () = {
+    const fn require_send<T: Send>() {}
+    require_send::<zimru_creator_t>();
+};

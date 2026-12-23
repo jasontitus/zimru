@@ -114,10 +114,10 @@ jobs:
         run: cargo build --release --features cffi
       - name: confirm libzimru.so produced
         run: test -f target/release/libzimru.so
-      - name: confirm include/zimru.h regenerated
-        run: test -f include/zimru.h
-      - name: cargo test (cffi smoke)
-        run: cargo test --release --features cffi --test cffi_smoke --test cffi_writer_smoke
+      - name: committed include/zimru.h matches the source
+        run: git diff --exit-code -- include/zimru.h
+      - name: cargo test (cffi unit and smoke)
+        run: cargo test --release --features cffi --lib --test cffi_smoke --test cffi_writer_smoke
 
   real-archives:
     name: Real-archive fixtures (pinned kiwix downloads)

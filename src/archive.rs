@@ -25,7 +25,9 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::cluster::{Cluster, RawOffsets};
-use crate::dirent::{ArticleEntry, DirectoryRecord, Dirent};
+use crate::dirent::{
+    ArticleEntry, DirectoryRecord, Dirent, MIME_DELETED, MIME_LINKTARGET, MIME_REDIRECT,
+};
 use crate::error::{Error, Result};
 use crate::header::{Header, NO_MAIN_PAGE};
 use crate::mime::MimeList;
@@ -697,17 +699,12 @@ impl Archive {
     /// namespace boundary in the URL pointer list. O(log n) — much faster
     /// than iterating every dirent when the caller only wants a count.
     pub fn entry_count_in_namespace(&self, ns: u8) -> Result<u32> {
-        let n = self.core.header.entry_count;
-        // Find first index where namespace >= ns.
-        let lo_idx = self.lower_bound_ns(ns, n)?;
-        // Find first index where namespace > ns (i.e. >= ns+1).
-        let hi_idx = self.lower_bound_ns(ns.saturating_add(1), n)?;
-        Ok(hi_idx.saturating_sub(lo_idx))
+        let range = self.namespace_range(ns)?;
+        Ok(range.end - range.start)
     }
 
-    /// On-disk byte length of the opened file. For
-    /// multipart archives this is currently the size of the part we've
-    /// opened; multipart-aware sizing is a future TODO.
+    /// Byte length of the opened source: the file size, or the length passed
+    /// to [`Archive::from_positioned`].
     pub fn file_len(&self) -> u64 {
         self.core.file_len
     }
@@ -737,20 +734,21 @@ impl Archive {
         let mut articles: u64 = 0;
         let mut media: u64 = 0;
         for idx in range {
-            let DirectoryRecord::Entry(Dirent::Article(article)) = self.directory_record(idx)?
-            else {
+            // The MIME index and namespace sit in the fixed prefix, so this
+            // scan needs neither the strings nor any pinned lookup page.
+            let off = self.url_pointer_with(idx, Access::Scan)?;
+            let (mimetype, ns) = self.core.storage.parse_with(off, Access::Scan, |buf| {
+                Ok((raw::u16_at(buf, 0)?, raw::u8_at(buf, 3)?))
+            })?;
+            if matches!(mimetype, MIME_REDIRECT | MIME_LINKTARGET | MIME_DELETED)
+                || (!new_scheme && (ns == NS_METADATA || ns == NS_INDEX))
+            {
                 continue;
-            };
-            if !new_scheme {
-                let ns = article.namespace;
-                if ns == NS_METADATA || ns == NS_INDEX {
-                    continue;
-                }
             }
             let is_article = self
                 .core
                 .mimes
-                .get(article.mimetype)
+                .get(mimetype)
                 .map(|m| m.starts_with("text/html"))
                 .unwrap_or(false);
             if is_article {
@@ -800,7 +798,7 @@ impl Archive {
             }
             let span = range.end - range.start;
             let pick = range.start + (x % span as u64) as u32;
-            return self.entry_by_url_index(pick);
+            return self.read_entry(pick, Access::Scan);
         }
         // Legacy: walk the full entry space, skip metadata and index
         // namespaces. The mixer's avalanche means each retry probes a
@@ -898,8 +896,9 @@ impl Archive {
     }
 
     /// Look up `(namespace, title)`. Search the title listing first, then
-    /// fall back to a path-order scan for entries excluded from a modern
-    /// front-article subset (including media and non-content namespaces).
+    /// fall back to scanning the namespace in path order for entries excluded
+    /// from a modern front-article subset (including media and non-content
+    /// namespaces).
     pub fn entry_by_ns_title(&self, ns: u8, title: &str) -> Result<Entry> {
         let listing = self.title_order()?;
         if listing.count() != 0 {
@@ -935,20 +934,26 @@ impl Archive {
         }
         // A full-table listing (header or v0 covering every entry) makes the
         // miss authoritative. Only a v1 front-article subset can hide the
-        // requested entry, and only then is the linear scan justified.
-        let n = self.core.header.entry_count;
-        if listing.count() == n {
+        // requested entry, and only then is a linear scan of its namespace
+        // justified.
+        if listing.count() == self.entry_count() {
             return Err(Error::EntryNotFound);
         }
-        for i in 0..n {
-            let DirectoryRecord::Entry(d) = self.directory_record(i)? else {
-                continue;
-            };
-            if d.namespace() == ns && d.title() == title {
+        for i in self.namespace_range(ns)? {
+            let off = self.url_pointer_with(i, Access::Scan)?;
+            // Compare borrowed titles, allocating only for the match. Retired
+            // markers have a title but cannot be returned as an entry.
+            let found = self.core.storage.parse_with(off, Access::Scan, |buf| {
+                if Dirent::title_key_at(buf, 0)? != (ns, title) {
+                    return Ok(None);
+                }
+                Dirent::parse_record(buf, 0).map(Some)
+            })?;
+            if let Some(DirectoryRecord::Entry(dirent)) = found {
                 return Ok(Entry {
                     archive: self.clone(),
                     url_index: i,
-                    dirent: d,
+                    dirent,
                 });
             }
         }
@@ -1034,26 +1039,37 @@ impl Archive {
     /// List all metadata keys (entries in the `M` namespace). Binary-
     /// searches for the `M`-namespace range instead of scanning every
     /// dirent, so cost scales with the (small) metadata count, not the
-    /// archive's entry count.
+    /// archive's entry count. Records that cannot be read are left out.
     pub fn get_metadata_keys(&self) -> Vec<String> {
-        let Ok(range) = self.namespace_range(NS_METADATA) else {
-            return Vec::new();
+        self.read_metadata_keys().0
+    }
+
+    /// The readable metadata keys, and whether an I/O error may have hidden
+    /// others. Malformed records are skipped without counting as an error.
+    pub(crate) fn read_metadata_keys(&self) -> (Vec<String>, Result<()>) {
+        let mut status = Ok(());
+        let mut note = |error| {
+            if matches!(error, Error::Io(_)) {
+                status = Err(error);
+            }
         };
-        let mut out = Vec::with_capacity((range.end - range.start) as usize);
+        let range = self.namespace_range(NS_METADATA).unwrap_or_else(|error| {
+            note(error);
+            0..0
+        });
+        let mut keys = Vec::with_capacity((range.end - range.start) as usize);
         for i in range {
-            let Ok(off) = self.url_pointer(i) else {
-                continue;
-            };
-            let Ok(url) = self
-                .core
-                .storage
-                .parse(off, |buf| Ok(Dirent::key_at(buf, 0)?.1.to_owned()))
-            else {
-                continue;
-            };
-            out.push(url);
+            let key = self.url_pointer(i).and_then(|off| {
+                self.core
+                    .storage
+                    .parse(off, |buf| Ok(Dirent::key_at(buf, 0)?.1.to_owned()))
+            });
+            match key {
+                Ok(key) => keys.push(key),
+                Err(error) => note(error),
+            }
         }
-        out
+        (keys, status)
     }
 
     /// Enumerate every cover/thumbnail illustration recorded in the
@@ -1121,16 +1137,7 @@ impl Archive {
     /// Just the path of the resolved main page (e.g. `"index"`), skipping
     /// the redirect chain. Useful for logging / info output.
     pub fn main_path(&self) -> Result<String> {
-        let mut cur = self.main_entry()?;
-        let mut depth = 0;
-        while cur.is_redirect() {
-            depth += 1;
-            if depth > 16 {
-                return Err(Error::RedirectLoop);
-            }
-            cur = cur.get_redirect_entry()?;
-        }
-        Ok(cur.path().to_string())
+        Ok(self.main_entry()?.resolve()?.path().to_string())
     }
 
     /// Read a metadata entry as a UTF-8 string. Shorthand for
@@ -1151,7 +1158,10 @@ impl Archive {
     pub fn namespace_range(&self, ns: u8) -> Result<std::ops::Range<u32>> {
         let n = self.core.header.entry_count;
         let start = self.lower_bound_ns(ns, n)?;
-        let end = self.lower_bound_ns(ns.saturating_add(1), n)?;
+        let end = match ns.checked_add(1) {
+            Some(next) => self.lower_bound_ns(next, n)?,
+            None => n,
+        };
         Ok(start..end)
     }
 
@@ -1969,21 +1979,12 @@ impl Entry {
     /// true, redirect chains are resolved transparently; otherwise calling
     /// this on a redirect returns [`Error::NotAnItem`].
     pub fn get_item(&self, follow: bool) -> Result<Item> {
-        let mut entry = self.clone();
-        let mut hops = 0;
-        while entry.is_redirect() {
-            if !follow {
-                return Err(Error::NotAnItem);
-            }
-            hops += 1;
-            if hops > MAX_REDIRECTS {
-                return Err(Error::RedirectLoop);
-            }
-            entry = entry.get_redirect_entry()?;
+        if !follow && self.is_redirect() {
+            return Err(Error::NotAnItem);
         }
-        let article = match entry.dirent {
-            Dirent::Article(a) => a,
-            Dirent::Redirect(_) => unreachable!(),
+        let entry = self.resolve()?;
+        let Dirent::Article(article) = entry.dirent else {
+            return Err(Error::NotAnItem);
         };
         Ok(Item {
             archive: entry.archive,
@@ -2103,23 +2104,45 @@ impl Item {
         if buf.is_empty() {
             return Ok(0);
         }
+        self.read_body_at(&self.body()?, offset, buf)
+    }
+
+    /// Locate the item's bytes, decoding its cluster if it is compressed. The
+    /// result keeps a decoded cluster alive for repeated range reads.
+    pub(crate) fn body(&self) -> Result<ItemBody> {
         let direct = self
             .archive
             .blob_direct_access(self.cluster_index(), self.blob_index())?;
-        if direct.is_direct {
-            if offset >= direct.size {
-                return Ok(0);
+        Ok(if direct.is_direct {
+            ItemBody::Direct(direct)
+        } else {
+            ItemBody::Decoded(self.get_data()?)
+        })
+    }
+
+    /// [`Item::read_at`] on a `body` this item returned earlier.
+    pub(crate) fn read_body_at(
+        &self,
+        body: &ItemBody,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        match body {
+            ItemBody::Direct(direct) => {
+                if offset >= direct.size {
+                    return Ok(0);
+                }
+                let length = (direct.size - offset).min(buf.len() as u64) as usize;
+                self.archive
+                    .read_at(direct.file_offset + offset, &mut buf[..length])
             }
-            let length = (direct.size - offset).min(buf.len() as u64) as usize;
-            return self
-                .archive
-                .read_at(direct.file_offset + offset, &mut buf[..length]);
+            ItemBody::Decoded(blob) => {
+                if offset >= blob.size() as u64 {
+                    return Ok(0);
+                }
+                Ok((&blob.data()[offset as usize..]).read(buf)?)
+            }
         }
-        let blob = self.get_data()?;
-        if offset >= blob.size() as u64 {
-            return Ok(0);
-        }
-        Ok((&blob.data()[offset as usize..]).read(buf)?)
     }
 
     // ---- ergonomic content accessors ----
@@ -2263,6 +2286,14 @@ impl Item {
     }
 }
 
+/// Where an item's bytes are read from.
+pub(crate) enum ItemBody {
+    /// A range of the archive file.
+    Direct(DirectAccess),
+    /// Part of a decoded cluster.
+    Decoded(Blob),
+}
+
 #[derive(Clone, Debug)]
 pub struct Blob {
     payload: Arc<Vec<u8>>,
@@ -2350,7 +2381,11 @@ impl Iterator for EntryIter {
         let idx = self.indices.next()?;
         Some(match self.kind {
             IterKind::ByPath => self.archive.read_entry(idx, Access::Scan),
-            IterKind::ByTitle => self.archive.entry_by_title_index(idx),
+            IterKind::ByTitle => self
+                .archive
+                .title_order()
+                .and_then(|order| order.id_with(&self.archive, idx, Access::Scan))
+                .and_then(|id| self.archive.read_entry(id, Access::Scan)),
         })
     }
 
@@ -2436,5 +2471,41 @@ impl std::fmt::Display for Summary {
             if self.has_checksum { "yes" } else { "no" }
         )?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "writer"))]
+mod tests {
+    use super::*;
+    use crate::writer::{Creator, Item as NewItem};
+
+    #[test]
+    fn full_scans_leave_pinned_lookup_slots_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.zim");
+        let mut creator = Creator::new();
+        creator.set_compression(crate::Compression::None);
+        let pad = "p".repeat(200);
+        for i in 0..4000 {
+            let name = format!("{i:05}-{pad}");
+            let title = format!("T{i:05}");
+            creator
+                .try_add_item(NewItem::html(name, title, "x"))
+                .unwrap();
+        }
+        creator.write_to(&path).unwrap();
+        let scan = |run: &dyn Fn(&Archive)| {
+            let archive = Archive::open(&path).unwrap();
+            run(&archive);
+            archive.core.storage.pinned_count()
+        };
+        // Binary searches may pin a few upper-tree pages. The directory spans
+        // several hundred, so a scan that pinned pages would fill every slot.
+        let limit = 40;
+        assert!(scan(&|a| assert_eq!(a.article_and_media_counts().unwrap(), (4000, 0))) < limit);
+        assert!(
+            scan(&|a| assert_eq!(a.iter_by_title().filter(|e| e.is_ok()).count(), 4000)) < limit
+        );
+        assert!(scan(&|a| assert!(!a.has_entry_by_title("absent"))) < limit);
     }
 }

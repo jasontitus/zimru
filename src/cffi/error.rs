@@ -31,11 +31,20 @@ pub enum zimru_error_code_t {
     BadMimeIndex = 13,
     ChecksumMismatch = 14,
     NotAnItem = 15,
+    /// The call itself was invalid: a NULL or malformed argument, a duplicate
+    /// path, or a request the handle cannot serve in its current state.
+    InvalidArgument = 16,
 }
 
 impl From<&Error> for zimru_error_code_t {
     fn from(e: &Error) -> Self {
         match e {
+            // An OS error of the same kind (`EINVAL`) is a failed operation.
+            Error::Io(e)
+                if e.kind() == std::io::ErrorKind::InvalidInput && e.raw_os_error().is_none() =>
+            {
+                Self::InvalidArgument
+            }
             Error::Io(_) => Self::Io,
             Error::BadMagic(_) => Self::BadMagic,
             Error::Truncated(_) => Self::Truncated,
@@ -56,6 +65,19 @@ impl From<&Error> for zimru_error_code_t {
             Error::NotAnItem => Self::NotAnItem,
         }
     }
+}
+
+/// An error that maps to [`zimru_error_code_t::InvalidArgument`].
+pub(super) fn invalid_argument(message: impl Into<String>) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        message.into(),
+    ))
+}
+
+/// The error for a required pointer argument that is NULL.
+pub(super) fn null_argument() -> Error {
+    invalid_argument("required pointer argument is NULL")
 }
 
 /// Wrap a Rust error in a heap-allocated `zimru_error_t` and write it
@@ -138,6 +160,21 @@ pub unsafe extern "C" fn zimru_error_free(err: *mut zimru_error_t) {
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn invalid_calls_and_failed_operations_have_different_codes() {
+        let code = |e: Error| zimru_error_code_t::from(&e) as i32;
+        assert_eq!(
+            code(null_argument()),
+            zimru_error_code_t::InvalidArgument as i32
+        );
+        #[cfg(unix)]
+        {
+            let os = std::io::Error::from_raw_os_error(22); // EINVAL
+            assert_eq!(os.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(code(Error::Io(os)), zimru_error_code_t::Io as i32);
+        }
+    }
 
     #[test]
     fn ffi_catch_converts_panics_into_zimru_error_without_unwinding() {

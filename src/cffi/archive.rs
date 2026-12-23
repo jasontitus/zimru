@@ -2,7 +2,7 @@ use std::ffi::{c_char, CStr, CString};
 use std::path::PathBuf;
 
 use crate::cffi::entry::{zimru_entry_t, ENTRY_VTABLE};
-use crate::cffi::error::{ffi_catch, ffi_catch_infallible, set_err, zimru_error_t};
+use crate::cffi::error::{ffi_catch, ffi_catch_infallible, null_argument, set_err, zimru_error_t};
 use crate::Archive;
 
 /// Opaque handle wrapping a [`crate::Archive`] plus the caches used to
@@ -31,7 +31,7 @@ pub unsafe extern "C" fn zimru_archive_open(
 ) -> *mut zimru_archive_t {
     ffi_catch(err, std::ptr::null_mut(), || {
         if path.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return std::ptr::null_mut();
         }
         let path_str = match CStr::from_ptr(path).to_str() {
@@ -189,7 +189,7 @@ pub unsafe extern "C" fn zimru_archive_get_entry_by_path(
 ) -> *mut zimru_entry_t {
     ffi_catch(err, std::ptr::null_mut(), || {
         if arc.is_null() || path.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return std::ptr::null_mut();
         }
         let path_str = match CStr::from_ptr(path).to_str() {
@@ -244,7 +244,7 @@ pub unsafe extern "C" fn zimru_archive_get_entry_by_ns_path(
 ) -> *mut zimru_entry_t {
     ffi_catch(err, std::ptr::null_mut(), || {
         if arc.is_null() || url.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return std::ptr::null_mut();
         }
         let url_str = match CStr::from_ptr(url).to_str() {
@@ -274,7 +274,7 @@ pub unsafe extern "C" fn zimru_archive_entry_by_url_index(
 ) -> *mut zimru_entry_t {
     ffi_catch(err, std::ptr::null_mut(), || {
         if arc.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return std::ptr::null_mut();
         }
         match (*arc).inner.entry_by_url_index(idx) {
@@ -298,7 +298,7 @@ pub unsafe extern "C" fn zimru_archive_entry_by_title_index(
 ) -> *mut zimru_entry_t {
     ffi_catch(err, std::ptr::null_mut(), || {
         if arc.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return std::ptr::null_mut();
         }
         match (*arc).inner.entry_by_title_index(idx) {
@@ -342,7 +342,7 @@ pub unsafe extern "C" fn zimru_archive_get_entry_by_title(
 ) -> *mut zimru_entry_t {
     ffi_catch(err, std::ptr::null_mut(), || {
         if arc.is_null() || title.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return std::ptr::null_mut();
         }
         let title_str = match CStr::from_ptr(title).to_str() {
@@ -473,7 +473,8 @@ pub struct zimru_illustration_t {
 /// allocated array sorted ascending. Sets `*out_count` and returns the
 /// pointer; the caller frees with [`zimru_illustrations_free`]. On
 /// archives with no illustrations sets `*out_count = 0` and returns
-/// NULL (still safe to pass to free).
+/// NULL (still safe to pass to free). Records that cannot be read are left
+/// out, so a read failure can also produce an empty result.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_archive_illustrations(
     arc: *const zimru_archive_t,
@@ -599,7 +600,7 @@ pub unsafe extern "C" fn zimru_archive_main_entry(
 ) -> *mut zimru_entry_t {
     ffi_catch(err, std::ptr::null_mut(), || {
         if arc.is_null() {
-            set_err(err, crate::Error::NoMainEntry);
+            set_err(err, null_argument());
             return std::ptr::null_mut();
         }
         match (*arc).inner.main_entry() {
@@ -644,7 +645,7 @@ pub unsafe extern "C" fn zimru_archive_cluster_offset(
 ) -> u64 {
     ffi_catch(err, 0, || {
         if arc.is_null() {
-            set_err(err, crate::Error::BadClusterIndex(idx, 0));
+            set_err(err, null_argument());
             return 0;
         }
         match (*arc).inner.cluster_offset(idx) {
@@ -786,7 +787,7 @@ pub unsafe extern "C" fn zimru_archive_metadata(
 ) -> *const u8 {
     ffi_catch(err, std::ptr::null(), || {
         if arc.is_null() || name.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return std::ptr::null();
         }
         let name_str = match CStr::from_ptr(name).to_str() {
@@ -902,7 +903,7 @@ pub unsafe extern "C" fn zimru_archive_random_entry(
 ) -> *mut zimru_entry_t {
     ffi_catch(err, std::ptr::null_mut(), || {
         if arc.is_null() {
-            set_err(err, crate::Error::EntryNotFound);
+            set_err(err, null_argument());
             return std::ptr::null_mut();
         }
         match (*arc).inner.random_content_entry() {
@@ -920,20 +921,22 @@ pub unsafe extern "C" fn zimru_archive_random_entry(
 /// documented `for (i = 0; i < count; i++)` enumeration can never see
 /// an index the key lookup answers with NULL (a raw namespace-range
 /// count could exceed the list when a corrupt dirent fails to parse).
+/// Also returns 0 if the keys could not be read; the next call tries again.
 #[no_mangle]
 pub unsafe extern "C" fn zimru_archive_metadata_keys_count(arc: *const zimru_archive_t) -> usize {
     ffi_catch_infallible(0, || {
         if arc.is_null() {
             return 0;
         }
-        cached_metadata_keys(&*arc).len()
+        cached_metadata_keys(&*arc).map_or(0, Vec::len)
     })
 }
 
 /// Borrowed pointer to the i'th metadata key as a NUL-terminated string.
-/// Lifetime tied to `arc`. Returns NULL if `idx` is out of range.
+/// Lifetime tied to `arc`. Returns NULL if `idx` is out of range or the keys
+/// could not be read.
 ///
-/// The key list is computed once on first call and cached on the
+/// The key list is computed once on first success and cached on the
 /// archive handle, so enumerating k keys costs one metadata-range walk
 /// total instead of one per call.
 #[no_mangle]
@@ -945,7 +948,7 @@ pub unsafe extern "C" fn zimru_archive_metadata_key(
         if arc.is_null() {
             return std::ptr::null();
         }
-        match cached_metadata_keys(&*arc).get(idx) {
+        match cached_metadata_keys(&*arc).and_then(|keys| keys.get(idx)) {
             Some(cs) => cs.as_ptr(),
             None => std::ptr::null(),
         }
@@ -954,13 +957,75 @@ pub unsafe extern "C" fn zimru_archive_metadata_key(
 
 /// The archive's metadata key names, computed once per handle. Shared
 /// by `zimru_archive_metadata_keys_count` and
-/// `zimru_archive_metadata_key` so count and list always agree.
-fn cached_metadata_keys(arc: &zimru_archive_t) -> &Vec<CString> {
-    arc.metadata_keys.get_or_init(|| {
-        arc.inner
-            .get_metadata_keys()
-            .into_iter()
-            .filter_map(|k| CString::new(k).ok())
-            .collect()
-    })
+/// `zimru_archive_metadata_key` so count and list always agree. `None` after
+/// an I/O error, which is not cached: a later call reads again.
+fn cached_metadata_keys(arc: &zimru_archive_t) -> Option<&Vec<CString>> {
+    if let Some(keys) = arc.metadata_keys.get() {
+        return Some(keys);
+    }
+    let (keys, status) = arc.inner.read_metadata_keys();
+    status.ok()?;
+    let keys = keys
+        .into_iter()
+        .filter_map(|k| CString::new(k).ok())
+        .collect();
+    Some(arc.metadata_keys.get_or_init(|| keys))
+}
+
+#[cfg(all(test, feature = "writer"))]
+mod tests {
+    use super::*;
+    use crate::writer::{Creator, Item};
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Flaky {
+        bytes: Vec<u8>,
+        failing: AtomicBool,
+    }
+
+    impl crate::archive::PositionedInput for Flaky {
+        fn read_exact_at(&self, offset: u64, destination: &mut [u8]) -> io::Result<()> {
+            if self.failing.load(Ordering::Relaxed) {
+                return Err(io::Error::other("device unavailable"));
+            }
+            let start = offset as usize;
+            destination.copy_from_slice(&self.bytes[start..start + destination.len()]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn metadata_keys_are_read_again_after_an_io_error() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut creator = Creator::new();
+        for i in 0..5_000 {
+            creator.add_item(Item::text(format!("item-{i}"), "", "x"));
+        }
+        creator.add_metadata("Title", "t");
+        creator.write_to(file.path()).unwrap();
+        let bytes = std::fs::read(file.path()).unwrap();
+        let length = bytes.len() as u64;
+        let input = Arc::new(Flaky {
+            bytes,
+            failing: AtomicBool::new(false),
+        });
+        let archive = zimru_archive_t {
+            inner: Archive::from_positioned(input.clone(), length, Default::default()).unwrap(),
+            metadata_values: Default::default(),
+            metadata_keys: Default::default(),
+        };
+        unsafe {
+            input.failing.store(true, Ordering::Relaxed);
+            assert_eq!(zimru_archive_metadata_keys_count(&archive), 0);
+            input.failing.store(false, Ordering::Relaxed);
+            let count = zimru_archive_metadata_keys_count(&archive);
+            let keys: Vec<_> = (0..count)
+                .map(|i| CStr::from_ptr(zimru_archive_metadata_key(&archive, i)))
+                .collect();
+            assert!(keys.contains(&c"Title"), "got {keys:?}");
+        }
+    }
 }

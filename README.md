@@ -196,9 +196,10 @@ streaming encoding.
 
 A successful finish writes tables and a checksum and performs structural
 checks. This is not a guarantee that external HTML links, custom metadata,
-or an external search index are semantically correct. The library writer
-creates its requested destination directly; applications needing atomic
-replacement should use their own temporary-output workflow.
+or an external search index are semantically correct. The writer stages its
+output in a temporary file beside the destination and renames it over the
+destination when it finishes. A failed or abandoned build leaves an existing
+file there unchanged.
 
 ### CLI examples
 

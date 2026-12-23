@@ -143,6 +143,11 @@ enum zimru_error_code_t
   zimru_error_code_t_BadMimeIndex = 13,
   zimru_error_code_t_ChecksumMismatch = 14,
   zimru_error_code_t_NotAnItem = 15,
+  /**
+   * The call itself was invalid: a NULL or malformed argument, a duplicate
+   * path, or a request the handle cannot serve in its current state.
+   */
+  zimru_error_code_t_InvalidArgument = 16,
 };
 #ifndef __cplusplus
 typedef int32_t zimru_error_code_t;
@@ -445,7 +450,8 @@ void zimru_archive_cluster_cache_stats(const struct zimru_archive_t *arc,
  * allocated array sorted ascending. Sets `*out_count` and returns the
  * pointer; the caller frees with [`zimru_illustrations_free`]. On
  * archives with no illustrations sets `*out_count = 0` and returns
- * NULL (still safe to pass to free).
+ * NULL (still safe to pass to free). Records that cannot be read are left
+ * out, so a read failure can also produce an empty result.
  */
 
 struct zimru_illustration_t *zimru_archive_illustrations(const struct zimru_archive_t *arc,
@@ -613,14 +619,16 @@ struct zimru_entry_t *zimru_archive_random_entry(const struct zimru_archive_t *a
  * documented `for (i = 0; i < count; i++)` enumeration can never see
  * an index the key lookup answers with NULL (a raw namespace-range
  * count could exceed the list when a corrupt dirent fails to parse).
+ * Also returns 0 if the keys could not be read; the next call tries again.
  */
  uintptr_t zimru_archive_metadata_keys_count(const struct zimru_archive_t *arc);
 
 /**
  * Borrowed pointer to the i'th metadata key as a NUL-terminated string.
- * Lifetime tied to `arc`. Returns NULL if `idx` is out of range.
+ * Lifetime tied to `arc`. Returns NULL if `idx` is out of range or the keys
+ * could not be read.
  *
- * The key list is computed once on first call and cached on the
+ * The key list is computed once on first success and cached on the
  * archive handle, so enumerating k keys costs one metadata-range walk
  * total instead of one per call.
  */
@@ -663,6 +671,8 @@ struct zimru_entry_t *zimru_archive_random_entry(const struct zimru_archive_t *a
  *
  * Other IDs return `false` with `*err` set to
  * [`crate::cffi::error::zimru_error_code_t::UnsupportedCompression`].
+ * Must be called before `zimru_creator_start_writing`; returns `false` with
+ * `*err` set afterwards.
  */
 
 bool zimru_creator_set_compression(struct zimru_creator_t *c,
@@ -677,6 +687,9 @@ bool zimru_creator_set_compression(struct zimru_creator_t *c,
  *   Default `19` when `ZSTD_CLEVEL` is unset.
  * * Xz — `0..=9`. Default `3`.
  * * None — ignored.
+ *
+ * Must be called before `zimru_creator_start_writing`; returns `false` with
+ * `*err` set afterwards.
  */
 
 bool zimru_creator_set_compression_level(struct zimru_creator_t *c,
@@ -686,7 +699,9 @@ bool zimru_creator_set_compression_level(struct zimru_creator_t *c,
 /**
  * Set the per-cluster decompressed-payload byte target. The bin-packer
  * closes the current cluster once its accumulated payload would exceed
- * this. Default 2 MiB matches `zimwriterfs` / `zimrecreate`.
+ * this. Default 2 MiB matches `zimwriterfs` / `zimrecreate`. Must be called
+ * before `zimru_creator_start_writing`; returns `false` with `*err` set
+ * afterwards.
  */
 
 bool zimru_creator_set_cluster_size_target(struct zimru_creator_t *c,
@@ -695,7 +710,8 @@ bool zimru_creator_set_cluster_size_target(struct zimru_creator_t *c,
 
 /**
  * Set the archive UUID. `uuid` must point to 16 readable bytes; the
- * bytes are copied (caller retains ownership).
+ * bytes are copied (caller retains ownership). Valid until the archive is
+ * finalized, including in streaming mode.
  */
 
 bool zimru_creator_set_uuid(struct zimru_creator_t *c,
@@ -825,9 +841,16 @@ bool zimru_creator_add_alias(struct zimru_creator_t *c,
 /**
  * Materialize the archive at `path`. Consumes the buffered work — on
  * success the only legal next call is `zimru_creator_free`. On failure
- * `*err` is set; the creator's inner state has still been consumed
- * (the partially-written file at `path` should be deleted by the
- * caller if it exists).
+ * `*err` is set and the creator's inner state has still been consumed.
+ *
+ * Output is staged next to `path` and renamed over it on success. After a
+ * failure, a file at `path` is the one that was there before the call: do
+ * not delete it.
+ *
+ * On a creator in streaming mode, `path` must be the one passed to
+ * `zimru_creator_start_writing`; the call then acts as
+ * [`zimru_creator_finish_writing`]. With another `path` it returns `false`
+ * with `*err` set and leaves the creator as it was.
  */
 
 bool zimru_creator_write_to(struct zimru_creator_t *c,
@@ -842,20 +865,25 @@ bool zimru_creator_write_to(struct zimru_creator_t *c,
  * cluster and stream-encodes-and-writes to disk as the cluster
  * fills. Peak memory also depends on individual item size, the writer's
  * queued work and per-entry metadata. This C API buffers chunked bodies
- * until `zimru_creator_end_item`.
+ * until `zimru_creator_end_item`, except large items begun with
+ * [`zimru_creator_begin_item_exact`].
  *
  * Any work already added via the buffered path before this call
  * is drained into the stream here.
  *
  * After `start_writing` succeeds, call `add_*` and friends as
- * usual, then call [`zimru_creator_finish_writing`] (NOT
- * `write_to`) to produce the final archive.
+ * usual, then call [`zimru_creator_finish_writing`] to produce the
+ * final archive. Output is staged next to `path`, which keeps its previous
+ * contents until then. Freeing the creator first discards the staged output.
  *
  * Errors:
  *
  * * `path` is unreadable as UTF-8 → `*err` set, returns `false`.
- * * Output file can't be created → `*err` set, returns `false`.
+ * * Output file can't be created → `*err` set, returns `false`. Work added
+ *   so far is kept, so the call can be repeated with another path.
  * * Already in streaming mode → `*err` set, returns `false`.
+ * * Writing the buffered work fails → `*err` set, returns `false`. This ends
+ *   the build: later calls fail with the same cause, and only `free` is useful.
  */
 
 bool zimru_creator_start_writing(struct zimru_creator_t *c,
@@ -874,6 +902,8 @@ bool zimru_creator_start_writing(struct zimru_creator_t *c,
  * * Creator was never started via `start_writing` → `*err` set,
  *   returns `false`. The creator handle remains valid; caller can
  *   either `start_writing` it now or `free` it.
+ * * An earlier call ended the build → `*err` set to that cause, returns
+ *   `false`. Inner creator is consumed.
  * * Mid-finalize I/O failure or unresolved redirect → `*err` set,
  *   returns `false`. Inner creator is consumed; only legal next
  *   call is `free`.
@@ -904,6 +934,8 @@ bool zimru_creator_start_writing(struct zimru_creator_t *c,
  *   Call `start_writing` first.
  * * Another chunked item is already in flight → `*err` set,
  *   returns `false`. Call `end_item` before starting a new one.
+ * * Invalid or duplicate path → `*err` set, returns `false`. No item is
+ *   started.
  */
 
 bool zimru_creator_begin_item(struct zimru_creator_t *c,
@@ -921,6 +953,11 @@ bool zimru_creator_begin_item(struct zimru_creator_t *c,
  *
  * `compress_override`: `-1` uses the creator default, `0` forces raw
  * storage, and `1` forces the creator's configured compression.
+ *
+ * The chunks must add up to `exact_size`: a chunk beyond it is refused by
+ * [`zimru_creator_item_chunk`], and [`zimru_creator_end_item`] refuses an
+ * item that is still short. Other errors are as for
+ * [`zimru_creator_begin_item`].
  */
 
 bool zimru_creator_begin_item_exact(struct zimru_creator_t *c,
@@ -934,13 +971,17 @@ bool zimru_creator_begin_item_exact(struct zimru_creator_t *c,
 
 /**
  * Append a chunk of body bytes to the in-flight chunked item.
- * Copies `len` bytes into the in-flight buffer. An empty chunk
+ * The bytes are copied or encoded before the call returns. An empty chunk
  * (`len == 0`, `chunk` may be NULL) adds no bytes to an active item.
  *
  * Errors:
  *
  * * No item in flight → `*err` set, returns `false`. Call
  *   `begin_item` first.
+ * * Chunk exceeds the size given to `begin_item_exact` → `*err` set, returns
+ *   `false`. No bytes are added; the item stays in flight.
+ * * Encode or write error on a large item → `*err` set, returns `false`.
+ *   This ends the build; only `free` is useful.
  */
 
 bool zimru_creator_item_chunk(struct zimru_creator_t *c,
@@ -957,8 +998,12 @@ bool zimru_creator_item_chunk(struct zimru_creator_t *c,
  * Errors:
  *
  * * No item in flight → `*err` set, returns `false`.
+ * * Fewer bytes than the size given to `begin_item_exact` → `*err` set,
+ *   returns `false`. The item stays in flight, so the missing bytes can
+ *   still be appended.
  * * Internal write/encode error during the (potentially
- *   triggered) cluster flush → `*err` set, returns `false`.
+ *   triggered) cluster flush → `*err` set, returns `false`. This ends the
+ *   build; only `free` is useful.
  */
  bool zimru_creator_end_item(struct zimru_creator_t *c, struct zimru_error_t **err);
 

@@ -25,13 +25,20 @@ manifest() {
     "$ZIMRU_DUMP" info "$archive" > "$base.info" 2> "$base.info.stderr" || return 1
     count=$(awk '/^count-entries: [0-9]+$/ { n++; count=$2 } END { if (n != 1) exit 1; print count }' "$base.info") || return 1
     "$ZIM_MANIFEST" "$archive" > "$base.raw" 2> "$base.stderr" || return 1
-    # Each entry must yield one complete TSV row with a unique nonempty path.
+    # Each entry must yield one complete TSV row with a unique nonempty path:
+    #   path R target          redirect
+    #   path I size md5        item
     # A successful helper that silently truncates is not a valid manifest.
     awk -F '\t' -v expected="$count" '
-        NF != 3 || $1 == "" || $2 == "" || $3 == "" || seen[$1]++ { bad=1 }
+        function redirect() { return $2 == "R" && NF == 3 && $3 != "" }
+        function item() {
+            return $2 == "I" && NF == 4 && $3 ~ /^[0-9]+$/ &&
+                length($4) == 32 && $4 !~ /[^0-9a-f]/
+        }
+        $1 == "" || !(redirect() || item()) || seen[$1]++ { bad=1 }
         END { exit (bad || NR != expected) }
     ' "$base.raw" || return 1
-    sort "$base.raw" > "$base.manifest" || return 1
+    LC_ALL=C sort "$base.raw" > "$base.manifest" || return 1
     echo "  verified manifest: $count entries ($base.manifest)"
 }
 failed=0

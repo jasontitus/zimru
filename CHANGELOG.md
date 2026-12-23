@@ -12,10 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cffi`: every `extern "C"` FFI entry point is wrapped in `std::panic::catch_unwind`
   so a Rust panic cannot unwind across the C ABI boundary, and
   `zimru_archive_metadata` recovers from poisoned locks instead of panicking.
-- `archive` / `cluster`: `ArchiveLimits::default()` now applies a safe default
-  cluster decode limit and shared concurrent in-flight decode budget,
-  `set_cluster_cache_max_bytes(0)` evicts the last cached cluster, and
-  `zimru_archive_open_with_limits` exposes bounded opening to C callers.
+- `archive`: `ArchiveLimits::cluster` applies caller-selected decode limits to
+  every materializing read of an archive opened with
+  `Archive::from_file_with_limits` or `Archive::from_positioned`. The default
+  leaves only the format-wide caps, and the C ABI does not expose limits.
+  `set_cluster_cache_max_bytes(0)` evicts the last cached cluster.
 - `zimwriterfs -x/--inflateHtml`: bounds decompressed HTML output with `.take`
   so gzip bombs fail cleanly instead of exhausting memory.
 - `writer`: `Creator::write_to` / `Streamer` now write to a sibling temporary
@@ -42,19 +43,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `github-actions`.
 
 ### Added
-- `archive`: `MultiPartInput` unlocks `.zimaa`/`.zimab` split-archive reading
-  on `Archive::from_positioned`; `Storage` deterministically pre-pins top
-  binary-search pivot pages at open; `Cluster` stores `Arc<Vec<u8>>` zero-copy
-  and uncompressed `get_bytes` / `Item::get_data` fast-path direct positioned
-  reads.
+- `archive`: `Archive::from_positioned` reads any `PositionedInput`, such as an
+  application's view of a split archive; the top binary-search pages stay
+  cached once a lookup has read them; `Cluster` shares its payload as
+  `Arc<Vec<u8>>`; `get_bytes`, `Item::bytes` and `Item::text` read
+  uncompressed items directly from the file.
 - `writer` / `cffi`: `Streamer::finalize` streams tables through a bounded
   `BufWriter` instead of a single contiguous `Vec<u8>`, and `cffi::creator`
   propagates item size hints so C callers can use streaming compression.
 - `cli` / `build`: `zimwriterfs`, `zimrecreate`, and `zimru` reject invalid
   numeric flags with exit code 2; `zimcheck -W` enforces its worker pool;
   `zimwriterfs`/`zimrecreate` fail closed when an explicit `xapianbuilder`
-  path is invalid or the child exits non-zero; `build.rs` writes generated
-  headers inside `OUT_DIR` unless explicitly requested.
+  path is invalid or the child exits non-zero; `build.rs` falls back to
+  `OUT_DIR` for the generated header when the source tree is read-only.
 - `writer`: `Creator::set_streaming_encode_threshold` to override the
   256 MiB chunked-item streaming-encode cutoff (used by tests and
   memory-constrained builds).
@@ -87,6 +88,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tests/benchmark_harnesses.rs` fault-injects stub upstream tools.
 
 ### Changed
+- C ABI: `zimru_error_code_t_InvalidArgument` (16) reports NULL or malformed
+  arguments, duplicate paths and calls that cannot apply in the handle's
+  state. These previously reported `EntryNotFound` or `Io`.
+- `writer`: `set_compression`, `set_compression_level` and
+  `set_cluster_size_target` panic after `start_writing`, like the other
+  settings it fixes, instead of doing nothing; the C ABI returns an error.
+  `set_uuid` now takes effect until the archive is finished.
+- `writer`: `write_to(path)` after `start_writing(other)` is an error; it used
+  to ignore `path` and report success. A call after a failed build reports the
+  original failure.
 - `zimrecreate`: reads source content grouped by cluster.
 - `zimdump dump`: deterministic shallow-wins collision policy.
 - `README` and inline code docs refreshed to match the current writer/tooling.
@@ -123,6 +134,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overrun bodies recoverably.
 
 ### Changed (performance)
+- `writer`: dropping an unfinished `Creator` (and `zimru_creator_free`)
+  discards queued clusters instead of compressing them first.
+- `zimru_item_read_at` decodes a compressed cluster once per call when the
+  cluster cache cannot hold it, not once per 64 KiB.
+- `reader`: article and media counts read two fields per entry, a missing
+  title is looked for only within its namespace, and full scans no longer
+  occupy the page slots reserved for lookups.
 - `Archive::blob_direct_access` (and the C ABI's `zimru_item_direct_access`
   / `zimru_item_warmup`) answers from the on-disk offset table instead of
   decoding and caching the whole cluster — warming a multi-GB uncompressed
@@ -144,6 +162,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the metadata count is O(log n).
 
 ### Fixed
+- `reader`: namespace ranges and counts include entries in namespace byte
+  `0xFF`.
+- C ABI: an I/O error while listing metadata keys is no longer remembered as
+  "no keys" for the life of the handle. Header comments no longer tell callers
+  to delete the destination after a failed `zimru_creator_write_to`; that would
+  remove the previous archive.
+- `bench/content-verify.sh`: accepts the two row shapes `zim-manifest` writes;
+  it rejected the manifest of every archive with entries.
 - `zimdump` / `zimwriterfs`: dump collisions and symlink round-trip; `dump` is
   now cluster-parallel.
 - `writer`: dropped redundant finalize I/O and corrected temp-file placement.
@@ -237,7 +263,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (exit 1) via the `try_*` API instead of panics.
 - `reader`: a title lookup miss against a full-table listing returns
   immediately instead of scanning every dirent.
-- `writer`: duplicate-key detection keeps a 16-byte digest per entry
+- `writer`: duplicate-key detection keeps a fixed-size digest per entry
   rather than a second copy of every path.
 - `cluster`: the xz decoder's memory limit is tied to the cluster cap, so
   a tiny cluster declaring a multi-GiB LZMA dictionary is rejected before

@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -487,6 +488,9 @@ type PipelineWriterDone = (File, u64, Vec<(u32, u64)>, u64, u64);
 struct EncodePipeline {
     job_tx: Option<std::sync::mpsc::SyncSender<EncodeJob>>,
     budget: Arc<ByteBudget>,
+    /// Set when the build is abandoned, so queued clusters are discarded
+    /// rather than compressed for a file that will be deleted.
+    cancelled: Arc<AtomicBool>,
     next_sequence: u64,
     workers: Vec<std::thread::JoinHandle<Duration>>,
     writer: Option<std::thread::JoinHandle<Result<PipelineWriterDone>>>,
@@ -494,6 +498,7 @@ struct EncodePipeline {
 
 impl Drop for EncodePipeline {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
         self.job_tx.take();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
@@ -613,10 +618,7 @@ impl Creator {
     /// tests and memory-constrained builds; must be called before
     /// [`Creator::start_writing`].
     pub fn set_streaming_encode_threshold(&mut self, bytes: usize) -> &mut Self {
-        assert!(
-            self.stream.is_none(),
-            "set_streaming_encode_threshold called after start_writing",
-        );
+        self.assert_configurable("set_streaming_encode_threshold");
         self.streaming_encode_threshold = bytes;
         self
     }
@@ -626,10 +628,7 @@ impl Creator {
     /// before [`Creator::start_writing`] (or [`Creator::write_to`]);
     /// changing strategy mid-write is unsupported and will panic.
     pub fn set_cluster_strategy(&mut self, s: ClusterStrategy) -> &mut Self {
-        assert!(
-            self.stream.is_none(),
-            "set_cluster_strategy called after start_writing",
-        );
+        self.assert_configurable("set_cluster_strategy");
         self.cluster_strategy = s;
         self
     }
@@ -712,13 +711,22 @@ impl Creator {
         Ok(())
     }
 
-    /// True iff `start_writing` has been called and the creator is
-    /// ready for streaming-mode `add_*` calls. Used by the C ABI to
-    /// validate `begin_item` preconditions without taking out a
-    /// borrow on the inner streamer.
-    #[doc(hidden)]
-    pub fn peek_streaming(&self) -> Option<()> {
-        self.stream.as_ref()?.ensure_writable().ok()
+    /// True once [`Creator::start_writing`] has opened the output, including
+    /// after an error has ended the build. Compression and cluster settings
+    /// are fixed from then on.
+    pub fn is_streaming(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// The path given to [`Creator::start_writing`], once it has succeeded.
+    #[cfg(feature = "cffi")]
+    pub(crate) fn streaming_path(&self) -> Option<&Path> {
+        self.stream.as_ref().map(|s| s.output_path.as_path())
+    }
+
+    #[track_caller]
+    fn assert_configurable(&self, setter: &str) {
+        assert!(!self.is_streaming(), "{setter} called after start_writing");
     }
 
     /// Streaming-mode push that propagates errors (unlike
@@ -998,7 +1006,10 @@ impl Creator {
         Ok(())
     }
 
+    /// Select the compression for clusters that do not override it. Must be
+    /// called before [`Creator::start_writing`]; panics afterwards.
     pub fn set_compression(&mut self, c: Compression) -> &mut Self {
+        self.assert_configurable("set_compression");
         self.compression = c;
         self
     }
@@ -1011,13 +1022,18 @@ impl Creator {
     /// * `Compression::Xz`   — accepts `0..=9`. The default is `3`.
     /// * `Compression::None` — ignored.
     ///
-    /// Pass `None` (or never call this) to use the default for the algorithm.
+    /// Without a call the default for the algorithm applies. Must be called
+    /// before [`Creator::start_writing`]; panics afterwards.
     pub fn set_compression_level(&mut self, level: i32) -> &mut Self {
+        self.assert_configurable("set_compression_level");
         self.compression_level = Some(level);
         self
     }
 
+    /// Set the decompressed size at which a cluster is closed. Must be called
+    /// before [`Creator::start_writing`]; panics afterwards.
     pub fn set_cluster_size_target(&mut self, bytes: usize) -> &mut Self {
+        self.assert_configurable("set_cluster_size_target");
         self.cluster_size_target = bytes.max(1);
         self
     }
@@ -1033,16 +1049,18 @@ impl Creator {
     /// producer's current buckets are separate from this limit.
     /// Must be called before [`Creator::start_writing`].
     pub fn set_max_in_flight_bytes(&mut self, bytes: usize) -> &mut Self {
-        assert!(
-            self.stream.is_none(),
-            "set_max_in_flight_bytes called after start_writing"
-        );
+        self.assert_configurable("set_max_in_flight_bytes");
         self.max_in_flight_bytes = bytes;
         self
     }
 
+    /// Set the archive UUID. It is written when the build finishes, so this is
+    /// also valid while streaming.
     pub fn set_uuid(&mut self, uuid: impl Into<crate::Uuid>) -> &mut Self {
         self.uuid = uuid.into().into_bytes();
+        if let Some(stream) = self.stream.as_mut() {
+            stream.uuid = self.uuid;
+        }
         self
     }
 
@@ -1050,9 +1068,9 @@ impl Creator {
     ///
     /// Two routes through this:
     ///
-    /// * If `start_writing` was already called, this is equivalent to
-    ///   [`Creator::finish_writing`] — `path` is ignored (the file is
-    ///   already open).
+    /// * If `start_writing` was already called with the same `path`, this is
+    ///   equivalent to [`Creator::finish_writing`]. A different `path` is an
+    ///   error: the archive could only appear somewhere else.
     /// * If `start_writing` was not called, all `add_*` work is in
     ///   in-RAM buffers; this opens the file at `path`, drains the
     ///   buffers through the streaming pipeline, and finalizes. Same
@@ -1061,7 +1079,14 @@ impl Creator {
     ///   [`Creator::finish_writing`] for production builds where
     ///   memory matters.
     pub fn write_to(mut self, path: impl AsRef<Path>) -> Result<()> {
-        if self.stream.is_some() {
+        if let Some(stream) = &self.stream {
+            if stream.output_path != path.as_ref() {
+                return Err(invalid_input(format!(
+                    "write_to({}) after start_writing({})",
+                    path.as_ref().display(),
+                    stream.output_path.display()
+                )));
+            }
             return self.finish_writing();
         }
         self.start_writing(path)?;
@@ -1096,7 +1121,7 @@ impl Creator {
         for item in self.items.drain(..) {
             if let Err(err) = s.push_item(item) {
                 // Bodies already moved into the stream cannot be replayed.
-                s.abort();
+                s.abort(&err);
                 return Err(err);
             }
         }
@@ -1359,6 +1384,8 @@ struct Streamer {
     /// Unlinks the staged sibling temporary file on drop unless `finalize`
     /// succeeds and atomically persists it onto `output_path`.
     staged_temp: Option<tempfile::TempPath>,
+    /// Message of the error that ended this build, if one has.
+    failure: Option<String>,
     file_pos: u64,
     output_path: std::path::PathBuf,
 
@@ -1503,14 +1530,20 @@ fn validate_regular_output_target(path: &Path) -> Result<()> {
 impl Streamer {
     fn ensure_writable(&self) -> Result<()> {
         if self.file.is_none() && self.pipeline.is_none() {
-            return Err(Error::Io(std::io::Error::other(
-                "archive build previously failed",
-            )));
+            return Err(Error::Io(io::Error::other(match &self.failure {
+                Some(cause) => format!("archive build previously failed: {cause}"),
+                None => "archive build previously failed".to_string(),
+            })));
         }
         Ok(())
     }
 
-    fn abort(&mut self) {
+    /// End the build irreversibly. The first `cause` is kept, so a later call
+    /// reports what went wrong instead of only that something did.
+    fn abort(&mut self, cause: &Error) {
+        if self.failure.is_none() {
+            self.failure = Some(cause.to_string());
+        }
         // Dropping a pipeline joins its workers and releases its output file.
         self.pipeline.take();
         self.file.take();
@@ -1552,9 +1585,11 @@ impl Streamer {
 
         // Establish ownership before spawning. A later OS spawn failure drops
         // the sender and joins every worker already waiting for its first job.
+        let cancelled = Arc::new(AtomicBool::new(false));
         let mut pipeline = EncodePipeline {
             job_tx: Some(job_tx),
             budget,
+            cancelled: cancelled.clone(),
             next_sequence: 0,
             workers: Vec::with_capacity(threads),
             writer: None,
@@ -1562,6 +1597,7 @@ impl Streamer {
         for _ in 0..threads {
             let job_rx = job_rx.clone();
             let out_tx = out_tx.clone();
+            let cancelled = cancelled.clone();
             let worker = std::thread::Builder::new().spawn(move || -> Duration {
                 let mut busy = Duration::ZERO;
                 loop {
@@ -1571,6 +1607,9 @@ impl Streamer {
                         Ok(j) => j,
                         Err(_) => break, // producer closed — done
                     };
+                    if cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let (sequence, idx, blobs, comp, permit) = job;
                     let t = Instant::now();
                     let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1731,6 +1770,7 @@ impl Streamer {
         Ok(Streamer {
             file: Some(file),
             staged_temp: Some(temp_path),
+            failure: None,
             file_pos: HEADER_SIZE as u64 + MIME_LIST_RESERVE as u64,
             output_path: path.to_path_buf(),
             compression,
@@ -1870,7 +1910,7 @@ impl Streamer {
             self.in_flight = match scratch_item {
                 Ok(item) => Some(item),
                 Err(error) => {
-                    self.abort();
+                    self.abort(&error);
                     return Err(error);
                 }
             };
@@ -1934,7 +1974,7 @@ impl Streamer {
                     .map_err(|e| Error::Decompression(format!("zstd chunk write: {e}")));
                 self.stats.streaming_encode += phase_start.elapsed();
                 if let Err(err) = r {
-                    self.abort();
+                    self.abort(&err);
                     return Err(err);
                 }
                 if let Some(ChunkedInFlight::StreamingZstd { bytes_written, .. }) =
@@ -1959,7 +1999,7 @@ impl Streamer {
                     .map_err(|e| Error::Io(std::io::Error::other(format!("raw chunk write: {e}"))));
                 self.stats.streaming_encode += phase_start.elapsed();
                 if let Err(err) = r {
-                    self.abort();
+                    self.abort(&err);
                     return Err(err);
                 }
                 *bytes_written += chunk.len() as u64;
@@ -2012,8 +2052,8 @@ impl Streamer {
                     namespace: meta.namespace,
                     compress: meta.compress,
                 });
-                if result.is_err() {
-                    self.abort();
+                if let Err(error) = &result {
+                    self.abort(error);
                 }
                 return result;
             }
@@ -2049,8 +2089,9 @@ impl Streamer {
         }) {
             Ok(completed) => completed,
             Err(error) => {
-                self.abort();
-                return Err(error.into());
+                let error = error.into();
+                self.abort(&error);
+                return Err(error);
             }
         };
         let title = if meta.title.is_empty() {
@@ -2253,7 +2294,7 @@ impl Streamer {
         // the old batch-drain trigger used to.
         let compression = bucket.compression;
         if let Err(err) = self.send_cluster(cluster_idx, bucket.blobs, compression) {
-            self.abort();
+            self.abort(&err);
             return Err(err);
         }
         // Reinsert empty bucket for reuse without map churn — keep
@@ -2765,7 +2806,10 @@ impl Streamer {
 
 impl Drop for Streamer {
     fn drop(&mut self) {
-        let _ = self.shutdown_pipeline();
+        // `finalize` has already drained the pipeline of a successful build;
+        // one still running here belongs to an abandoned build. It must release
+        // the staged file before the temporary path is unlinked.
+        self.pipeline.take();
         self.in_flight.take();
     }
 }
@@ -3130,11 +3174,110 @@ mod tests {
         assert!(creator
             .try_add_item(Item::text("next", "", b"body"))
             .is_err());
-        assert!(creator.finish_writing().is_err());
+        let error = creator.finish_writing().unwrap_err().to_string();
+        assert!(
+            error.contains("previously failed") && error.contains("MIME"),
+            "a later call reports the first failure, got: {error}"
+        );
         assert!(
             !path.exists(),
             "failed build must not leave a partial file at target path"
         );
+    }
+
+    #[test]
+    fn dropping_a_build_discards_queued_clusters() {
+        const CLUSTER_BYTES: usize = 512 * 1024;
+        // As many clusters as the workers and their queue hold together, so
+        // the build is dropped while most of them still wait.
+        let clusters = 3 * rayon::current_num_threads();
+        let mut state = 1u64;
+        // Incompressible bytes: output size shows how many were encoded.
+        let mut body = || -> Vec<u8> {
+            (0..CLUSTER_BYTES / 8)
+                .flat_map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (state ^ (state >> 29)).to_le_bytes()
+                })
+                .collect()
+        };
+        let bodies: Vec<_> = (0..clusters).map(|_| body()).collect();
+        let path = output_path("abandoned");
+        let mut creator = Creator::new();
+        creator
+            .set_compression_level(19)
+            .set_cluster_size_target(1)
+            .set_max_in_flight_bytes(1 << 30);
+        creator.start_writing(&path).unwrap();
+        let output = creator.stream.as_ref().unwrap().file.as_ref().unwrap();
+        let output = output.try_clone().unwrap();
+        for (i, body) in bodies.into_iter().enumerate() {
+            creator
+                .try_add_item(Item::text(format!("item-{i}"), "", body))
+                .unwrap();
+        }
+        drop(creator);
+        let written = output.metadata().unwrap().len();
+        assert!(
+            written < (clusters * CLUSTER_BYTES * 3 / 4) as u64,
+            "{written} bytes were written for an abandoned archive"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn write_to_refuses_a_path_other_than_the_started_one() {
+        let (started, other) = (output_path("started"), output_path("other"));
+        let mut creator = Creator::new();
+        creator.start_writing(&started).unwrap();
+        creator.add_item(Item::text("home", "Home", "body"));
+        assert!(creator.write_to(&other).is_err());
+        assert!(!started.exists() && !other.exists());
+
+        let mut creator = Creator::new();
+        creator.start_writing(&started).unwrap();
+        creator.add_item(Item::text("home", "Home", "body"));
+        creator.write_to(&started).unwrap();
+        assert_eq!(
+            crate::Archive::open(&started)
+                .unwrap()
+                .get_text("home")
+                .unwrap(),
+            "body"
+        );
+        std::fs::remove_file(started).unwrap();
+    }
+
+    #[test]
+    fn uuid_set_while_streaming_is_written() {
+        let path = output_path("uuid");
+        let mut creator = Creator::new();
+        creator.set_uuid([1; 16]);
+        creator.start_writing(&path).unwrap();
+        creator.set_uuid([2; 16]);
+        creator.finish_writing().unwrap();
+        let archive = crate::Archive::open(&path).unwrap();
+        assert_eq!(archive.uuid().into_bytes(), [2; 16]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn settings_fixed_by_start_writing_cannot_be_changed_later() {
+        type Setter = fn(&mut Creator) -> &mut Creator;
+        let setters: [Setter; 3] = [
+            |c| c.set_compression(Compression::None),
+            |c| c.set_compression_level(1),
+            |c| c.set_cluster_size_target(1),
+        ];
+        for setter in setters {
+            let mut creator = Creator::new();
+            setter(&mut creator);
+            creator.start_writing(output_path("fixed")).unwrap();
+            let late = std::panic::AssertUnwindSafe(|| {
+                setter(&mut creator);
+            });
+            assert!(std::panic::catch_unwind(late).is_err());
+        }
     }
 
     #[test]

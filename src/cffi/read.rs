@@ -1,4 +1,4 @@
-use super::error::{set_err, zimru_error_t};
+use super::error::{invalid_argument, set_err, zimru_error_t};
 use crate::{Error, Result};
 use std::io;
 
@@ -16,7 +16,7 @@ pub(super) unsafe fn copy_read_at<T>(
     len: usize,
     out_read: *mut usize,
     err: *mut *mut zimru_error_t,
-    read: impl Fn(&T, u64, &mut [u8]) -> Result<usize>,
+    mut read: impl FnMut(&T, u64, &mut [u8]) -> Result<usize>,
 ) -> bool {
     if !out_read.is_null() {
         out_read.write(0);
@@ -26,13 +26,7 @@ pub(super) unsafe fn copy_read_at<T>(
         || (dst.is_null() && len != 0)
         || len > isize::MAX as usize
     {
-        set_err(
-            err,
-            Error::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid positional read arguments",
-            )),
-        );
+        set_err(err, invalid_argument("invalid positional read arguments"));
         return false;
     }
     let source = &*source;
