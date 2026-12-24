@@ -17,7 +17,14 @@
 # region so one run's writeback is not charged to the next.
 #
 # Usage: bench/toolset-bench.sh <zim> [<zim>...]
-#   env: UPSTREAM_DIR OUR_DIR PAIRS OUT DETAIL
+#   env: UPSTREAM_DIR OUR_DIR PAIRS OUT DETAIL THREADS
+#
+# THREADS lists the thread counts for the zimcheck cases, by default 1 and the
+# number of CPUs. Both tools get the same count: left to their defaults,
+# upstream uses one thread and zimru every CPU, which measures the defaults
+# rather than the tools. zimdump and zimbench have no such option, and zimru's
+# `zimdump dump` uses every CPU where upstream's uses one.
+#
 # Exit status is non-zero when any archive is missing or any run exits >1
 # (a crash or hard error, not findings); such rows print ABORT, never a time.
 set -uo pipefail
@@ -25,6 +32,12 @@ set -uo pipefail
 UPSTREAM_DIR="${UPSTREAM_DIR:-/opt/zim-tools-upstream/zim-tools_linux-x86_64-3.8.0}"
 OUR_DIR="${OUR_DIR:-./target/release}"
 PAIRS="${PAIRS:-1}"
+read -r -a THREADS <<< "${THREADS:-1 $(nproc)}"
+for n in "${THREADS[@]}"; do
+    [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "bad thread count in THREADS: $n" >&2; exit 1; }
+done
+# On a single CPU the default would measure everything twice.
+[[ ${#THREADS[@]} != 2 || ${THREADS[0]} != "${THREADS[1]}" ]] || THREADS=("${THREADS[0]}")
 OUT="${OUT:-$(mktemp -d "${TMPDIR:-/tmp}/ztoolset.XXXXXX")}"
 mkdir -p "$OUT" || exit 1
 DETAIL="${DETAIL:-$OUT/run-times.log}"
@@ -61,8 +74,8 @@ run_once() {
     printf '%s %s' "$(awk "BEGIN{printf \"%.3f\", $end - $start}")" "$rc"
 }
 
-printf "%-34s %-22s %10s %10s %9s %9s\n" ARCHIVE CASE ZIMRU UPSTREAM SPEEDUP "EXIT zr/up"
-printf -- "%s\n" "$(printf '%.0s-' {1..104})"
+printf "%-34s %-26s %10s %10s %9s %9s\n" ARCHIVE CASE ZIMRU UPSTREAM SPEEDUP "EXIT zr/up"
+printf -- "%s\n" "$(printf '%.0s-' {1..108})"
 
 for zim in "$@"; do
     [[ -f "$zim" ]] || { echo "missing archive: $zim" >&2; failed=1; continue; }
@@ -71,13 +84,16 @@ for zim in "$@"; do
 
     # Each case is a label plus the argument list shared by both tools; the
     # tool binary is prefixed per slot below.
-    CASES=(
-      "zimcheck -C"
-      "zimcheck -I"
-      "zimcheck -R"
-      "zimcheck -A"
+    CASES=()
+    for n in "${THREADS[@]}"; do
+        for check in -C -I -R -U -A; do
+            CASES+=("zimcheck $check --threads=$n")
+        done
+    done
+    CASES+=(
       "zimdump info"
       "zimdump list"
+      "zimdump list --details"
       "zimdump dump"
       # NOT COMPARABLE — kept so the asymmetry stays visible rather than
       # being quietly dropped. Upstream's zimbench collects the URL lists and
@@ -119,11 +135,11 @@ for zim in "$@"; do
             # An aborted run (exit > 1: crash or hard error) is not a fast run:
             # no time, no speedup, non-zero exit.
             failed=1
-            printf "%-34s %-22s %10s %10s %9s %9s\n" "$name" "$label" ABORT ABORT - "$zr_rc/$up_rc"
+            printf "%-34s %-26s %10s %10s %9s %9s\n" "$name" "$label" ABORT ABORT - "$zr_rc/$up_rc"
             continue
         fi
         speedup=$(awk "BEGIN{printf \"%.2fx\", $up_best / $zr_best}")
-        printf "%-34s %-22s %10s %10s %9s %9s\n" "$name" "$label" \
+        printf "%-34s %-26s %10s %10s %9s %9s\n" "$name" "$label" \
             "${zr_best}s" "${up_best}s" "$speedup" "$zr_rc/$up_rc"
     done
     rm -rf "$DUMPDIR"
