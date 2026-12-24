@@ -507,17 +507,36 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
     // On legacy archives the namespace is the first directory of the export
     // (`A/Home`, `I/logo.png`): that keeps links between them working.
     let scope = Scope::new(&arc, opts.ns);
-    let dump_path = |e: &Entry| {
-        let mut rel = safe_path(&namespaces::entry_path(&arc, e));
-        // `foo` and `foo/` are distinct URLs, common in web crawls, but one
-        // filename. When both exist the latter keeps its slash, which marks
-        // it for `_exceptions/`.
-        if let Some(sibling) = e.path().strip_suffix('/') {
-            if arc.entry_by_ns_path(e.namespace(), sibling).is_ok() {
-                rel.push('/');
+    // `foo`, `foo/` and `/foo` are distinct URLs, but one filename. The entry
+    // with exactly that name gets it, else the first one. The others keep
+    // their path as it is, which marks them for `_exceptions/`.
+    let mut claimed: HashSet<String> = HashSet::new();
+    let mut claims: HashMap<String, String> = HashMap::new();
+    for entry in scope.entries() {
+        let path = namespaces::entry_path(&arc, &entry?);
+        let rel = safe_path(&path);
+        if rel != path {
+            claims.entry(rel).or_insert(path);
+        }
+    }
+    if !claims.is_empty() {
+        for entry in scope.entries() {
+            let path = namespaces::entry_path(&arc, &entry?);
+            if claims.contains_key(&path) {
+                claimed.insert(path);
             }
         }
-        rel
+    }
+    let dump_path = |e: &Entry| {
+        let path = namespaces::entry_path(&arc, e);
+        let rel = safe_path(&path);
+        let taken = rel != path
+            && (claimed.contains(&rel) || claims.get(&rel).is_some_and(|first| *first != path));
+        if taken {
+            path
+        } else {
+            rel
+        }
     };
 
     // Filesystem path collisions are expected in real archives: an
@@ -595,8 +614,8 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
         // be written, for example to a log on a full disk.
         let _ = writeln!(
             io::stderr(),
-            "Wrote {} to {}",
-            dir.join(rel).display(),
+            "Wrote {}/{rel} to {}",
+            dir.display(),
             dir.join(exc).display()
         );
     };
@@ -795,9 +814,9 @@ fn plan_dump<'a>(
     let mut destinations = HashSet::new();
     for rel in paths {
         // A shallow file keeps its name; nested archive entries are exiled,
-        // and so is `foo/` when `foo` exists (see `dump_path`).
+        // and so are other spellings of a name that is taken (see `dump_path`).
         let path = Path::new(rel);
-        let mut fallback = rel.ends_with('/')
+        let mut fallback = rel != safe_path(rel)
             || path
                 .ancestors()
                 .skip(1)
@@ -1078,6 +1097,8 @@ fn exception_dest(exceptions_dir: &std::path::Path, rel: &str) -> PathBuf {
         match c {
             '%' => esc.push_str("%25"),
             '/' => esc.push_str("%2f"),
+            '\\' if cfg!(windows) => esc.push_str("%5c"),
+            ':' if cfg!(windows) => esc.push_str("%3a"),
             _ => esc.push(c),
         }
     }
