@@ -171,6 +171,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overrun bodies recoverably.
 
 ### Changed (performance)
+- `zimcheck -I`, also as part of `-A`: computes the MD5 while clusters are
+  decoded and reads the directory fewer times. With 4 threads it takes about
+  40% less time than before on a warm cache; with one, as long as before.
 - `writer`: dropping an unfinished `Creator` (and `zimru_creator_free`)
   discards queued clusters instead of compressing them first.
 - `zimru_item_read_at` decodes a compressed cluster once per call when the

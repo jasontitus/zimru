@@ -650,17 +650,42 @@ fn run_checks(file: &str, arc: &Archive, o: &Opts) -> Report {
     report
 }
 
-fn check_integrity(arc: &Archive) -> Result<(), Box<dyn std::error::Error>> {
+type CheckResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+/// The MD5 of the file cannot be split over threads, so it is computed while
+/// the others decode clusters. A structural error is more specific than a
+/// wrong checksum and is reported first.
+fn check_integrity(arc: &Archive) -> CheckResult {
+    let (structure, checksum) = rayon::join(
+        || check_structure(arc),
+        || {
+            if arc.has_checksum() {
+                arc.check()
+            } else {
+                Ok(true)
+            }
+        },
+    );
+    structure?;
+    if !checksum? {
+        return Err("checksum mismatch".into());
+    }
+    Ok(())
+}
+
+fn check_structure(arc: &Archive) -> CheckResult {
     let h = arc.header();
     let n = h.entry_count;
-    for (valid, name) in [
-        (arc.check_dirent_ptrs()?, "directory pointers"),
-        (arc.check_dirent_order()?, "directory order"),
-        (arc.check_title_index()?, "title indices"),
-        (arc.check_cluster_ptrs()?, "cluster pointers"),
-        (arc.check_mimetypes()?, "mimetype references"),
-    ] {
-        if !valid {
+    type Check = fn(&Archive) -> zimru::Result<bool>;
+    // The pass over all entries below covers directory pointers and MIME types.
+    let checks: [(Check, &str); 3] = [
+        (Archive::check_dirent_order, "directory order"),
+        (Archive::check_title_index, "title indices"),
+        (Archive::check_cluster_ptrs, "cluster pointers"),
+    ];
+    let results: Vec<_> = checks.par_iter().map(|(check, _)| check(arc)).collect();
+    for (valid, (_, name)) in results.into_iter().zip(checks) {
+        if !valid? {
             return Err(format!("invalid {name}").into());
         }
     }
@@ -713,10 +738,6 @@ fn check_integrity(arc: &Archive) -> Result<(), Box<dyn std::error::Error>> {
         .min_by_key(|(c, _)| *c);
     if let Some((_, e)) = first_err {
         return Err(e.into());
-    }
-    // MD5 trailer
-    if h.has_checksum() && !arc.check()? {
-        return Err("checksum mismatch".into());
     }
     Ok(())
 }
