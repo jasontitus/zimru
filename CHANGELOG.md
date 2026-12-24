@@ -206,8 +206,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `zimdump list --details` reads the sizes of a cluster once, not once per item
   in it, and `zimcheck -U` looks links up in memory. `zimcheck` no longer keeps
   a record of every article without findings. On an archive of 3.1 GB with
-  743,000 entries, the listing went from 23 minutes to 7 seconds and `-U` from
-  170 to 26 seconds; `-U` needs less than a third of the memory.
+  743,000 entries and with 4 cores, the listing went from 21 minutes to 5 seconds
+  and `-U` from 190 to 21 seconds; `-U` needs less than a third of the memory.
 - `reader`: redirect chains of more than 16 hops are followed, up to 1024.
 - `zimdump dump`: one redirect to a missing entry no longer stops the export, and
   entries with file names of more than 255 bytes are saved under a shortened name
