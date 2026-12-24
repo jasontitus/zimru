@@ -66,6 +66,8 @@ Other differences:
 - When both `20` and `20/20` exist, `20` keeps its place and `20/20` goes to
   `_exceptions/`. Upstream may move either, and redirects to it then lead nowhere
   or to the wrong depth.
+- Entries that need the same file name, such as `0` and `/0`, are all exported:
+  the one with exactly that name keeps it, the others go to `_exceptions/`.
 - File names of more than 255 bytes are cut as upstream does, but end in `~` and a
   digest instead of `~1`, `~2`, … Redirects lead to the shortened name; upstream's
   lead nowhere. A directory name that long makes upstream stop.

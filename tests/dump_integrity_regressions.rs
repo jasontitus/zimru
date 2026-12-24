@@ -240,8 +240,6 @@ fn ambiguous_dump_names_fail_before_creating_or_replacing_output() {
     let archive = work.path("input.zim");
     let root = work.path("root");
     for mut fixture in [
-        Fixture::new(&["a", "docs//page", "docs/page"], &[]),
-        Fixture::new(&["a", "docs/page"], &[("docs/./page", "a")]),
         Fixture::new(&["a", "docs", "docs/page", "_exceptions/docs%2fpage"], &[]),
         Fixture::new(
             &["a", "docs", "_exceptions/docs%2fpage/sub"],
@@ -256,6 +254,61 @@ fn ambiguous_dump_names_fail_before_creating_or_replacing_output() {
             assert_eq!(output.status.code(), Some(2));
             assert!(String::from_utf8_lossy(&output.stderr).contains("dump destination"));
             assert!(!root.exists());
+        }
+    }
+}
+
+/// Wikipedia has `0` and `/0`, `HTTPS:/` and `HTTPS://`, and more of the kind.
+#[cfg(unix)]
+#[test]
+fn dump_keeps_every_entry_whose_name_is_taken() {
+    let work = Workspace::new();
+    let archive = work.path("input.zim");
+    Fixture::new(
+        &[
+            "/dev",
+            "/dev/",
+            "../../up",
+            "/up",
+            "docs//page",
+            "docs/page",
+            "a",
+        ],
+        &[
+            ("docs/./page", "a"),
+            ("to-dev", "/dev/"),
+            ("to-page", "docs//page"),
+        ],
+    )
+    .save(&archive);
+    for symbolic in [false, true] {
+        let root = work.path(if symbolic { "symbolic" } else { "html" });
+        let output = dump(&archive, &root, symbolic);
+        assert_success(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("//dev/ to "), "{stderr}");
+        for (file, entry) in [
+            ("dev", "/dev"),
+            ("_exceptions/%2fdev%2f", "/dev/"),
+            ("up", "../../up"),
+            ("_exceptions/%2fup", "/up"),
+            ("docs/page", "docs/page"),
+            ("_exceptions/docs%2f%2fpage", "docs//page"),
+        ] {
+            let expected = format!("payload:{entry}");
+            assert_eq!(fs::read(root.join(file)).unwrap(), expected.as_bytes());
+        }
+        for (file, entry, url) in [
+            ("_exceptions/docs%2f.%2fpage", "a", "../a"),
+            ("to-dev", "/dev/", "_exceptions/%252fdev%252f"),
+            ("to-page", "docs//page", "_exceptions/docs%252f%252fpage"),
+        ] {
+            let text = fs::read_to_string(root.join(file)).unwrap();
+            if symbolic {
+                assert_eq!(text, format!("payload:{entry}"));
+            } else {
+                assert!(text.contains(&format!("0;url={url}\"")), "{text}");
+            }
         }
     }
 }

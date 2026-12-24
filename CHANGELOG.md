@@ -230,8 +230,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   UTF-8, ignores script text, and reports links above the root and redirects
   to missing entries. Every error appears in the `-J` output. `-L` takes linear
   time on long redirect chains.
-- `zimdump dump`: `foo/` beside `foo` goes to `_exceptions/`, and an unreadable
-  cluster costs only its own entries.
+- `zimdump dump`: `foo/` or `/foo` beside `foo` goes to `_exceptions/` instead of
+  stopping the export, and an unreadable cluster costs only its own entries.
 - `zimwriterfs`: sniffs the type of files with an unknown extension (`St.
   Louis`), decodes character references in titles, bounds the bytes read ahead
   (`--max-memory` lowers the bound), and rejects a missing `--welcome` page and
