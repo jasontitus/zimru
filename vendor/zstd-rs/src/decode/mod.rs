@@ -190,7 +190,7 @@ impl Decompressor {
             block_max: h.window_size.min(BLOCK_MAX as u64) as usize,
             window: usize::try_from(h.window_size).unwrap_or(usize::MAX),
         };
-        Ok(FrameBlocks { decoder: self, dict, header: h, bounds, out, last: false })
+        Ok(FrameBlocks { decoder: self, dict, header: h, bounds, out, end: start, last: false })
     }
 
     /// Decodes one compressed block at `pos`; returns the new logical end.
@@ -271,8 +271,18 @@ pub struct FrameBlocks<'a> {
     dict: Option<&'a DecoderDictionary>,
     header: FrameHeader,
     bounds: Bounds,
+    /// The decoded bytes, then zeroed or stale spare bytes that the next block
+    /// overwrites. Dropping the frame removes them.
     out: &'a mut Vec<u8>,
+    /// Length of the decoded bytes in `out`.
+    end: usize,
     last: bool,
+}
+
+impl Drop for FrameBlocks<'_> {
+    fn drop(&mut self) {
+        self.out.truncate(self.end);
+    }
 }
 
 impl FrameBlocks<'_> {
@@ -290,32 +300,32 @@ impl FrameBlocks<'_> {
         if self.last || block.size > self.bounds.block_max || body.len() != block.stored_size() {
             return Err(Error::Corrupt("unexpected block length or sequence"));
         }
-        let start = self.out.len();
-        match block.ty {
+        let start = self.end;
+        self.end = match block.ty {
             BlockType::Rle => {
                 make_room(self.out, start, block.size, &self.bounds)?;
-                self.out[start..].fill(body[0]);
+                self.out[start..start + block.size].fill(body[0]);
+                start + block.size
             }
             BlockType::Raw => {
                 make_room(self.out, start, block.size, &self.bounds)?;
-                self.out[start..].copy_from_slice(body);
+                self.out[start..start + block.size].copy_from_slice(body);
+                start + block.size
             }
             BlockType::Compressed => {
-                let end = self.decoder.block(body, self.dict, &self.bounds, start, self.out);
-                self.out.truncate(end.as_ref().copied().unwrap_or(start));
-                end?;
+                self.decoder.block(body, self.dict, &self.bounds, start, self.out)?
             }
-        }
+        };
         self.last = block.last;
         Ok(())
     }
 
     /// Everything decoded so far, including the output of earlier frames.
-    pub fn output(&self) -> &[u8] { self.out }
+    pub fn output(&self) -> &[u8] { &self.out[..self.end] }
 
     /// Verify the final block, declared content size and checksum, if present.
     pub fn finish(self, checksum: Option<u32>) -> Result<()> {
-        let produced = &self.out[self.bounds.frame_start..];
+        let produced = &self.out[self.bounds.frame_start..self.end];
         if !self.last { return Err(Error::Truncated); }
         if self.header.content_size.is_some_and(|size| size != produced.len() as u64) {
             return Err(Error::ContentSize);

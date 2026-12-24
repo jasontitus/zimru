@@ -174,6 +174,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `zimcheck -I`, also as part of `-A`: computes the MD5 while clusters are
   decoded and reads the directory fewer times. With 4 threads it takes about
   40% less time than before on a warm cache; with one, as long as before.
+- Zstandard decoding is about 40% faster: sequences are decoded in batches and
+  executed in a loop of their own, so that cache misses of several matches
+  overlap. Frames below about 500 bytes take 0.2 microseconds longer.
+- The archive checksum is computed about 30% faster by the crate's own MD5
+  (`src/md5.rs`), which replaces the `md5` dependency.
+- `zimcheck -A`: checks whether a page is valid UTF-8 before converting it.
+  With the two changes above, `-I` takes about 20% less time and `-A` 20% less
+  on one thread.
 - `writer`: dropping an unfinished `Creator` (and `zimru_creator_free`)
   discards queued clusters instead of compressing them first.
 - `zimru_item_read_at` decodes a compressed cluster once per call when the

@@ -522,7 +522,7 @@ impl Archive {
         if pos == 0 || self.core.storage.range(pos, 16).is_err() {
             return Err(Error::NoChecksum);
         }
-        let mut h = md5::Context::new();
+        let mut h = crate::md5::Context::new();
         let mut reader = self.core.storage.reader(0..pos);
         let mut buf = vec![0; 128 * 1024];
         loop {
@@ -532,7 +532,7 @@ impl Archive {
             }
             h.consume(&buf[..n]);
         }
-        Ok(h.finalize().0 == self.checksum()?)
+        Ok(h.finalize() == self.checksum()?)
     }
 
     /// Return the full mime-type list (in declaration order).

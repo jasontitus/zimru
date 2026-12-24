@@ -27,7 +27,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use zimru::{Archive, Dirent, Entry, Error, Item, NS_CONTENT_NEW};
+use zimru::{md5, Archive, Dirent, Entry, Error, Item, NS_CONTENT_NEW};
 
 #[path = "_args.rs"]
 mod args;
@@ -1120,7 +1120,7 @@ fn fit_name(name: &str) -> Cow<'_, str> {
     if name.len() <= MAX_BYTES {
         return Cow::Borrowed(name);
     }
-    let mark = format!("~{}", &hex_lower(&md5::compute(name).0)[..8]);
+    let mark = format!("~{}", &hex_lower(&md5::compute(name))[..8]);
     let mut end = MAX_BYTES - mark.len();
     while !name.is_char_boundary(end) {
         end -= 1;

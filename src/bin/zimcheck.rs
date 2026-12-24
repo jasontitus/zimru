@@ -35,7 +35,7 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use unicode_segmentation::UnicodeSegmentation;
-use zimru::{Archive, DirectoryRecord, Dirent, Error, NS_METADATA};
+use zimru::{md5, Archive, DirectoryRecord, Dirent, Error, NS_METADATA};
 
 #[path = "_args.rs"]
 mod args;
@@ -1230,7 +1230,7 @@ fn scan_content(arc: &Archive, wanted: Wanted) -> Scan {
                 if wanted.redundant && !bytes.is_empty() {
                     out.payloads.push(Payload {
                         size: bytes.len(),
-                        digest: md5::compute(bytes).0,
+                        digest: md5::compute(bytes),
                         cluster: cidx,
                         url_index: b.url_index,
                     });
@@ -1238,7 +1238,10 @@ fn scan_content(arc: &Archive, wanted: Wanted) -> Scan {
                 if (wanted.internal || wanted.external) && b.is_html {
                     // Links are ASCII-delimited, so a page in another encoding
                     // is still worth scanning.
-                    let text = String::from_utf8_lossy(bytes);
+                    // Checking first is several times faster than converting,
+                    // which walks even valid text byte by byte.
+                    let text = std::str::from_utf8(bytes)
+                        .map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed);
                     for (kind, link) in extract_link_targets(&text) {
                         let decoded = html::decode_entities(link);
                         let link = normalize_url_whitespace(&decoded);

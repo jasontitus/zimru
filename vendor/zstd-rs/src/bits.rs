@@ -124,6 +124,11 @@ impl<'a> RevReader<'a> {
         RevReader { src, ptr, container: load(src, ptr), consumed }
     }
 
+    /// The same position as a [`Window`].
+    pub fn window(self) -> Window<'a> {
+        Window { src: self.src, ptr: self.ptr, container: self.container, consumed: self.consumed }
+    }
+
     /// Reads `nb` bits (0..=57 after a refill); past-the-start bits are zero.
     #[inline(always)]
     pub fn read(&mut self, nb: u32) -> u64 {
@@ -170,6 +175,45 @@ impl<'a> RevReader<'a> {
     /// True when every bit of the stream was consumed exactly.
     pub fn finished(&self) -> bool {
         self.ptr == 0 && self.consumed == 64
+    }
+}
+
+/// [`RevReader`] for a loop that stops well before the start of the stream, so
+/// reads and reloads need no end-of-stream branches.
+#[derive(Clone, Copy)]
+pub struct Window<'a> {
+    src: &'a [u8],
+    ptr: usize,
+    container: u64,
+    consumed: u32,
+}
+
+impl<'a> Window<'a> {
+    /// True while two reloads cannot run past the stream start.
+    #[inline(always)]
+    pub fn roomy(&self) -> bool {
+        self.ptr >= 16 && self.consumed <= 64
+    }
+
+    /// Makes at least 57 bits available. Call at most twice per `roomy` check.
+    #[inline(always)]
+    pub fn reload(&mut self) {
+        self.ptr -= (self.consumed >> 3) as usize;
+        self.consumed &= 7;
+        self.container = load(self.src, self.ptr);
+    }
+
+    /// Reads `nb` bits, at most the number available.
+    #[inline(always)]
+    pub fn read(&mut self, nb: u32) -> u64 {
+        let v = (self.container.wrapping_shl(self.consumed) >> 1) >> (63 - nb);
+        self.consumed += nb;
+        v
+    }
+
+    /// Hands the position back to the careful bit reader.
+    pub fn into_reader(self) -> RevReader<'a> {
+        RevReader { src: self.src, ptr: self.ptr, container: self.container, consumed: self.consumed }
     }
 }
 

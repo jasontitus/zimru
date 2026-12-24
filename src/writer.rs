@@ -2730,7 +2730,7 @@ impl Streamer {
         let file = self.file_mut()?;
         file.seek(SeekFrom::Start(0))?;
         crate::io_hints::hint_sequential(file);
-        let mut hash = md5::Context::new();
+        let mut hash = crate::md5::Context::new();
         let count = std::io::copy(
             &mut std::io::Read::take(&mut *file, checksum_pos),
             &mut hash,
@@ -2742,7 +2742,7 @@ impl Streamer {
             )
             .into());
         }
-        let digest = hash.finalize().0;
+        let digest = hash.finalize();
         self.file_mut()?.seek(SeekFrom::Start(checksum_pos))?;
         self.file_mut()?.write_all(&digest)?;
         self.file_mut()?.sync_all()?;

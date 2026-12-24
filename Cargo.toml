@@ -88,7 +88,6 @@ zstd-rs = { path = "vendor/zstd-rs", version = "=0.1.0" }
 lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std"] }
 crc = "3"
 chksum-hash-sha2-256 = "=0.0.1"
-md5 = "0.8.1"
 rayon = { version = "1", optional = true }
 thiserror = "2"
 # The optional writer uses a condition variable for its byte budget.
@@ -108,6 +107,7 @@ rustix = { version = "1.1", features = ["fs"] }
 # Independent reference implementations for interoperability tests.
 xz2 = "0.1"
 hex = "0.4"
+md5 = "0.8.1"
 zstd = { version = "0.13", default-features = false, features = ["zstdmt"] }
 criterion = { version = "0.5", default-features = false, features = ["plotters", "cargo_bench_support"] }
 

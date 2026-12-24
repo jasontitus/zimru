@@ -73,6 +73,9 @@ pub mod dirent;
 pub mod error;
 pub mod header;
 pub mod io_hints;
+// For the crate's own command-line tools, not part of the API.
+#[doc(hidden)]
+pub mod md5;
 pub mod mime;
 mod raw;
 pub mod uuid;
