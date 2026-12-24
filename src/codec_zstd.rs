@@ -115,6 +115,7 @@ fn decode(
                     frame.decode_block(block, &scratch).map_err(codec_error)?;
                 }
                 if enough(frame.output()) {
+                    drop(frame);
                     return Ok(out);
                 }
                 if block.is_last() {

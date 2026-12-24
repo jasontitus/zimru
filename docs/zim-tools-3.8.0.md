@@ -38,6 +38,8 @@ Other differences:
 
 - `-R` lists the duplicates of small articles first. Upstream's order has no
   visible rule; the pairs are the same.
+- `-I` decodes every cluster in full. Upstream passes an archive with a damaged
+  cluster if its checksum was computed after the damage.
 - `-I` also fails on redirect loops. Upstream leaves those to `-L`; `-A` reports
   them either way.
 - The message for a damaged archive says what is damaged. After a failed `-I`

@@ -503,6 +503,23 @@ fn zimcheck_names_the_stored_checksum_when_it_is_wrong() {
     assert!(report.contains("invalid: checksum mismatch\n"), "{report}");
 }
 
+/// Both are found at the same time, on different threads.
+#[test]
+fn zimcheck_reports_what_is_damaged_rather_than_the_wrong_checksum() {
+    let dir = TempDir::new();
+    let zim = Zim::modern().html("C/a", "x");
+    let zim = saved(&dir, zim.add("C/b", "text/plain", Body::Damaged));
+    let mut bytes = fs::read(&zim).unwrap();
+    let start = bytes.len() - 16;
+    bytes[start..].fill(0xab);
+    fs::write(&zim, bytes).unwrap();
+    for threads in ["--threads=1", "--threads=4"] {
+        let report = exits_with(1, run(ZIMCHECK, &["-I", threads], &zim));
+        assert!(report.contains("cluster decompression failed"), "{report}");
+        assert!(!report.contains("checksum mismatch"), "{report}");
+    }
+}
+
 #[test]
 fn zimdump_reports_missing_entries_and_details_like_upstream() {
     let dir = TempDir::new();

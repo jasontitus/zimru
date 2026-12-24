@@ -27,9 +27,9 @@ pub unsafe extern "C" fn zimru_uuid_generate(seed: *const u8, seed_len: usize, o
         } else {
             std::slice::from_raw_parts(seed, seed_len)
         };
-        let mut h = md5::Context::new();
+        let mut h = crate::md5::Context::new();
         h.consume(bytes);
-        let mut digest: [u8; 16] = h.finalize().0;
+        let mut digest: [u8; 16] = h.finalize();
         // RFC 4122-style version/variant nibbles so downstream UUID
         // validators don't reject the value.
         digest[6] = (digest[6] & 0x0f) | 0x40; // version 4

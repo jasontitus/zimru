@@ -35,7 +35,7 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use unicode_segmentation::UnicodeSegmentation;
-use zimru::{Archive, DirectoryRecord, Dirent, Error, NS_METADATA};
+use zimru::{md5, Archive, DirectoryRecord, Dirent, Error, NS_METADATA};
 
 #[path = "_args.rs"]
 mod args;
@@ -650,17 +650,42 @@ fn run_checks(file: &str, arc: &Archive, o: &Opts) -> Report {
     report
 }
 
-fn check_integrity(arc: &Archive) -> Result<(), Box<dyn std::error::Error>> {
+type CheckResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+/// The MD5 of the file cannot be split over threads, so it is computed while
+/// the others decode clusters. A structural error is more specific than a
+/// wrong checksum and is reported first.
+fn check_integrity(arc: &Archive) -> CheckResult {
+    let (structure, checksum) = rayon::join(
+        || check_structure(arc),
+        || {
+            if arc.has_checksum() {
+                arc.check()
+            } else {
+                Ok(true)
+            }
+        },
+    );
+    structure?;
+    if !checksum? {
+        return Err("checksum mismatch".into());
+    }
+    Ok(())
+}
+
+fn check_structure(arc: &Archive) -> CheckResult {
     let h = arc.header();
     let n = h.entry_count;
-    for (valid, name) in [
-        (arc.check_dirent_ptrs()?, "directory pointers"),
-        (arc.check_dirent_order()?, "directory order"),
-        (arc.check_title_index()?, "title indices"),
-        (arc.check_cluster_ptrs()?, "cluster pointers"),
-        (arc.check_mimetypes()?, "mimetype references"),
-    ] {
-        if !valid {
+    type Check = fn(&Archive) -> zimru::Result<bool>;
+    // The pass over all entries below covers directory pointers and MIME types.
+    let checks: [(Check, &str); 3] = [
+        (Archive::check_dirent_order, "directory order"),
+        (Archive::check_title_index, "title indices"),
+        (Archive::check_cluster_ptrs, "cluster pointers"),
+    ];
+    let results: Vec<_> = checks.par_iter().map(|(check, _)| check(arc)).collect();
+    for (valid, (_, name)) in results.into_iter().zip(checks) {
+        if !valid? {
             return Err(format!("invalid {name}").into());
         }
     }
@@ -713,10 +738,6 @@ fn check_integrity(arc: &Archive) -> Result<(), Box<dyn std::error::Error>> {
         .min_by_key(|(c, _)| *c);
     if let Some((_, e)) = first_err {
         return Err(e.into());
-    }
-    // MD5 trailer
-    if h.has_checksum() && !arc.check()? {
-        return Err("checksum mismatch".into());
     }
     Ok(())
 }
@@ -1209,7 +1230,7 @@ fn scan_content(arc: &Archive, wanted: Wanted) -> Scan {
                 if wanted.redundant && !bytes.is_empty() {
                     out.payloads.push(Payload {
                         size: bytes.len(),
-                        digest: md5::compute(bytes).0,
+                        digest: md5::compute(bytes),
                         cluster: cidx,
                         url_index: b.url_index,
                     });
@@ -1217,7 +1238,10 @@ fn scan_content(arc: &Archive, wanted: Wanted) -> Scan {
                 if (wanted.internal || wanted.external) && b.is_html {
                     // Links are ASCII-delimited, so a page in another encoding
                     // is still worth scanning.
-                    let text = String::from_utf8_lossy(bytes);
+                    // Checking first is several times faster than converting,
+                    // which walks even valid text byte by byte.
+                    let text = std::str::from_utf8(bytes)
+                        .map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed);
                     for (kind, link) in extract_link_targets(&text) {
                         let decoded = html::decode_entities(link);
                         let link = normalize_url_whitespace(&decoded);

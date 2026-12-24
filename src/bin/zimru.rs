@@ -16,7 +16,7 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use zimru::{Archive, Error};
+use zimru::{md5, Archive, Error};
 
 #[path = "_args.rs"]
 mod args;
@@ -321,12 +321,12 @@ fn cmd_readall(args: &[String], out: &mut impl Write) -> Result<ExitCode, Error>
             writeln!(out, "throughput_MBs: {:.2}", mb / secs)?;
         }
         if let Some(h) = hasher {
-            let d: [u8; 16] = h.finalize().0;
+            let d: [u8; 16] = h.finalize();
             writeln!(out, "blob_md5:       {}", hex_lower(&d))?;
         }
     }
     if let Some(h) = content {
-        let digest: [u8; 16] = h.finalize().0;
+        let digest: [u8; 16] = h.finalize();
         // Explicit requested digests are machine-readable even with --quiet.
         // This compares user entries, not regenerated M/X/W metadata or layout.
         writeln!(out, "content_entries: {content_entries}")?;

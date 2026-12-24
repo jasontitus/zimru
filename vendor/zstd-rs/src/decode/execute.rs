@@ -3,7 +3,7 @@
 //!
 //! The output vector is pre-sized with `SLACK` spare bytes past the logical end,
 //! so short copies can move fixed 16-byte chunks ("wild copies") without per-byte
-//! bounds logic; the caller truncates it to the logical length afterwards.
+//! bounds logic; the caller truncates it to the logical length after the frame.
 use crate::error::{Error, Result};
 #[cfg(test)]
 use crate::frame::BLOCK_MAX;
@@ -11,6 +11,14 @@ use alloc::vec::Vec;
 
 /// Spare bytes kept past the logical end of the output (and of literal buffers).
 pub const SLACK: usize = 32;
+
+/// One decoded sequence: `ll` literals, then `ml` bytes from `offset` back.
+#[derive(Clone, Copy, Default)]
+pub struct Seq {
+    pub ll: u32,
+    pub ml: u32,
+    pub offset: u32,
+}
 
 /// Execution context for one block.
 pub struct Exec<'a> {
@@ -56,8 +64,8 @@ impl<'a> Exec<'a> {
     #[cold]
     fn grow(&mut self, end: usize) -> Result<()> {
         let cap = self.limit.min(self.block_end);
-        // The caller drops the unused tail after every block. Grow by this block's
-        // output, not the whole buffer, or each tiny block would zero 128 KiB.
+        // Grow by this block's output so far, not to its maximum, or a tiny
+        // frame would zero 128 KiB.
         let spare = (end - self.block_start).max(1024);
         let want = end.saturating_add(spare).min(cap).max(end);
         let want = want.saturating_add(SLACK).min(self.allocation_limit);
@@ -115,6 +123,64 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
+    /// Executes `seqs` in order. It does what [`Exec::sequence`] does for each,
+    /// but settles all bounds with one check and keeps the cursors in locals.
+    /// A sequence that fails the check goes to `sequence`, which handles buffer
+    /// growth, dictionary matches and every error.
+    #[inline(never)]
+    pub fn sequences(&mut self, lits: &[u8], lits_len: usize, seqs: &[Seq]) -> Result<()> {
+        // Up to here a literal copy may read 16 bytes and a sequence write `SLACK` spare ones.
+        let lits_end = lits_len.min(lits.len().saturating_sub(16));
+        let mut seqs = seqs.iter();
+        loop {
+            let out_end = self.limit.min(self.block_end).min(self.buf.len().saturating_sub(SLACK));
+            let (frame_start, window) = (self.frame_start, self.window);
+            let buf = &mut self.buf[..];
+            let (mut pos, mut lit_pos) = (self.pos, self.lit_pos);
+            let slow = loop {
+                let Some(s) = seqs.next() else { break None };
+                let (ll, ml, offset) = (s.ll as usize, s.ml as usize, s.offset as usize);
+                let (lit_end, from) = (lit_pos + ll, pos + ll);
+                let end = from + ml;
+                // An offset of 0 wraps, so it fails too.
+                let history = (from - frame_start).min(window);
+                if end > out_end || lit_end > lits_end || offset.wrapping_sub(1) >= history {
+                    break Some(s);
+                }
+                buf[pos..pos + 16].copy_from_slice(&lits[lit_pos..lit_pos + 16]);
+                if ll > 16 {
+                    buf[pos + 16..from].copy_from_slice(&lits[lit_pos + 16..lit_end]);
+                }
+                if offset >= 16 {
+                    // In 16-byte steps, so that a match overlapping itself reads
+                    // what the steps before it wrote.
+                    let at = from - offset;
+                    let mut i = 0;
+                    loop {
+                        buf.copy_within(at + i..at + i + 16, from + i);
+                        buf.copy_within(at + i + 16..at + i + 32, from + i + 16);
+                        i += 32;
+                        if i >= ml {
+                            break;
+                        }
+                    }
+                } else {
+                    copy_near_match(buf, from, offset, ml);
+                }
+                (pos, lit_pos) = (end, lit_end);
+            };
+            (self.pos, self.lit_pos) = (pos, lit_pos);
+            let Some(s) = slow else { return Ok(()) };
+            self.slow_sequence(lits, lits_len, s)?;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slow_sequence(&mut self, lits: &[u8], lits_len: usize, s: &Seq) -> Result<()> {
+        self.sequence(lits, lits_len, s.ll as usize, s.ml as usize, s.offset as usize)
+    }
+
     /// Appends the literals left after the last sequence.
     pub fn finish(&mut self, lits: &[u8], lits_len: usize) -> Result<()> {
         let rest = lits_len.checked_sub(self.lit_pos).ok_or(Error::Corrupt("literal cursor past end"))?;
@@ -125,6 +191,12 @@ impl<'a> Exec<'a> {
         self.lit_pos = lits_len;
         Ok(())
     }
+}
+
+/// [`copy_match`] for the rarer short offsets, kept out of the main loop.
+#[inline(never)]
+fn copy_near_match(buf: &mut [u8], pos: usize, offset: usize, len: usize) {
+    copy_match(buf, pos, offset, len);
 }
 
 /// Copies `len` bytes from `offset` back to `pos` (overlap repeats the pattern).
@@ -235,6 +307,80 @@ mod tests {
             want.push(want[want.len() - 9]);
         }
         assert_eq!(out, want);
+    }
+
+    #[test]
+    fn a_batch_gives_the_same_output_and_error_as_single_sequences() {
+        let mut x = 1u64;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as u32
+        };
+        let lits: Vec<u8> = (0..4000u32).map(|i| (i * 31 >> 3) as u8).collect();
+        let (mut finished, mut failed) = (0, 0);
+        for round in 0..4000 {
+            let mut produced = 20;
+            let seqs: Vec<Seq> = (0..below(90))
+                .map(|_| {
+                    let ll = if below(4) == 0 { below(60) } else { below(17) };
+                    let ml = 3 + if below(4) == 0 { below(200) } else { below(33) };
+                    produced += ll;
+                    // Mostly within the history; sometimes 0, in the dictionary, or too far back.
+                    let offset = match below(60) {
+                        0 => 0,
+                        1 => produced + below(30),
+                        2..=20 => 1 + below(20),
+                        _ => 1 + below(produced as u64),
+                    };
+                    produced += ml;
+                    Seq { ll, ml, offset }
+                })
+                .collect();
+            let lits_len = if round % 3 == 0 {
+                below(1500) as usize
+            } else {
+                lits.len() - below(40) as usize
+            };
+            let limit = if round % 3 == 1 {
+                below(5000) as usize + 20
+            } else {
+                1 << 20
+            };
+            let run = |batch: bool| {
+                // Sometimes with spare bytes past every limit already in place.
+                let mut buf = alloc::vec![5; if round % 2 == 0 { 20 } else { 10_000 }];
+                let mut ex = Exec::new(&mut buf, 20, 0, b"dictionary", limit, 2500, 1500, limit + 100);
+                let r = if batch {
+                    ex.sequences(&lits, lits_len, &seqs)
+                } else {
+                    seqs.iter().try_for_each(|s| {
+                        ex.sequence(
+                            &lits,
+                            lits_len,
+                            s.ll as usize,
+                            s.ml as usize,
+                            s.offset as usize,
+                        )
+                    })
+                };
+                let (pos, lit_pos) = (ex.pos, ex.lit_pos);
+                buf.truncate(pos);
+                (r, lit_pos, buf)
+            };
+            let one_by_one = run(false);
+            assert_eq!(run(true), one_by_one, "round {round}");
+            if one_by_one.0.is_ok() {
+                finished += 1
+            } else {
+                failed += 1
+            }
+        }
+        assert!(
+            finished > 500 && failed > 500,
+            "{finished} finished, {failed} failed"
+        );
     }
 
     #[test]
