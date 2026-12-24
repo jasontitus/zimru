@@ -310,6 +310,9 @@ impl FrameBlocks<'_> {
         Ok(())
     }
 
+    /// Everything decoded so far, including the output of earlier frames.
+    pub fn output(&self) -> &[u8] { self.out }
+
     /// Verify the final block, declared content size and checksum, if present.
     pub fn finish(self, checksum: Option<u32>) -> Result<()> {
         let produced = &self.out[self.bounds.frame_start..];

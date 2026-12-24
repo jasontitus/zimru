@@ -21,12 +21,13 @@
 //! per-item table (`--by-item`) showing where storage is going inside the
 //! archive: compressed cluster size, decompressed payload, and ratio.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use zimru::{Archive, Dirent, Entry, Error, NS_CONTENT_NEW};
+use zimru::{Archive, Dirent, Entry, Error, Item, NS_CONTENT_NEW};
 
 #[path = "_args.rs"]
 mod args;
@@ -268,29 +269,73 @@ fn cmd_list(args: &[String]) -> Result<ExitCode, Error> {
     let arc = open_archive(&opts)?;
     let scope = Scope::new(&arc, opts.ns);
 
+    let mut sizes = ItemSizes::new(&arc);
+
     // One selected entry is always shown in full.
     if let Some(idx) = opts.idx {
-        print_list_entry(&arc, &entry_at(&arc, opts.ns, idx)?, true)?;
+        print_details(&arc, &entry_at(&arc, opts.ns, idx)?, &mut sizes)?;
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(url) = &opts.url {
         let e = namespaces::lookup(&arc, opts.ns, url)?;
-        print_list_entry(&arc, &e, true)?;
+        print_details(&arc, &e, &mut sizes)?;
         return Ok(ExitCode::SUCCESS);
     }
     for entry in scope.entries() {
-        print_list_entry(&arc, &entry?, opts.details)?;
+        let entry = entry?;
+        if opts.details {
+            print_details(&arc, &entry, &mut sizes)?;
+        } else {
+            println!("{}", namespaces::entry_path(&arc, &entry));
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_list_entry(archive: &Archive, e: &Entry, details: bool) -> Result<(), Error> {
-    let path = namespaces::entry_path(archive, e);
-    if !details {
-        println!("{path}");
-        return Ok(());
+/// Item sizes, remembered per cluster. A listing in path order visits clusters
+/// at random, so asking each item would decode the same ones over and over.
+struct ItemSizes<'a> {
+    archive: &'a Archive,
+    /// `None` for a cluster that cannot be read.
+    clusters: HashMap<u32, Option<Vec<u64>>>,
+    /// Number of sizes held, and allowed. Every item has a blob of its own, so
+    /// only an archive with invented offset tables reaches the limit.
+    held: usize,
+    limit: usize,
+}
+
+impl<'a> ItemSizes<'a> {
+    fn new(archive: &'a Archive) -> Self {
+        Self {
+            archive,
+            clusters: HashMap::new(),
+            held: 0,
+            limit: (archive.entry_count() as usize)
+                .saturating_mul(2)
+                .max(1 << 16),
+        }
     }
-    println!("path: {path}");
+
+    fn get(&mut self, item: &Item) -> Option<u64> {
+        let (cluster, blob) = (item.cluster_index(), item.blob_index() as usize);
+        if let Some(sizes) = self.clusters.get(&cluster) {
+            return sizes.as_ref()?.get(blob).copied();
+        }
+        let sizes = self.archive.cluster_blob_sizes(cluster).ok();
+        let size = sizes.as_ref().and_then(|sizes| sizes.get(blob).copied());
+        self.held += sizes.as_ref().map_or(0, Vec::len);
+        if self.held > self.limit {
+            self.clusters.clear();
+            self.held = 0;
+        } else {
+            self.clusters.insert(cluster, sizes);
+        }
+        size
+    }
+}
+
+fn print_details(archive: &Archive, e: &Entry, sizes: &mut ItemSizes) -> Result<(), Error> {
+    println!("path: {}", namespaces::entry_path(archive, e));
     println!("* title:          {}", e.title());
     println!("* idx:            {}", e.index());
     if e.is_redirect() {
@@ -301,7 +346,7 @@ fn print_list_entry(archive: &Archive, e: &Entry, details: bool) -> Result<(), E
     } else if let Ok(item) = e.get_item(false) {
         println!("* type:           item");
         println!("* mime-type:      {}", item.mimetype());
-        if let Ok(sz) = item.size() {
+        if let Some(sz) = sizes.get(&item) {
             println!("* item size:      {sz}");
         }
     }
@@ -546,7 +591,10 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(rel.to_owned(), exc.to_string_lossy().into_owned());
-        eprintln!(
+        // Unlike `eprintln!`, do not abandon the export when messages cannot
+        // be written, for example to a log on a full disk.
+        let _ = writeln!(
+            io::stderr(),
             "Wrote {} to {}",
             dir.join(rel).display(),
             dir.join(exc).display()
@@ -679,7 +727,7 @@ fn cmd_dump(args: &[String]) -> Result<ExitCode, Error> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut log = String::new();
     for line in &lines {
-        eprintln!("{line}");
+        let _ = writeln!(io::stderr(), "{line}");
         log.push_str(line);
         log.push('\n');
     }
@@ -1039,7 +1087,24 @@ fn exception_dest(exceptions_dir: &std::path::Path, rel: &str) -> PathBuf {
     if esc.is_empty() || esc == "." || esc == ".." {
         esc.insert(0, '_');
     }
-    exceptions_dir.join(esc)
+    exceptions_dir.join(&*fit_name(&esc))
+}
+
+/// Shorten a file name that common filesystems would refuse, as real archives
+/// have them. Like upstream, cut it and mark the cut with `~`, but follow that
+/// with a digest rather than a running number: the same name then always gets
+/// the same replacement, so redirects and directories keep leading to it.
+fn fit_name(name: &str) -> Cow<'_, str> {
+    const MAX_BYTES: usize = 255;
+    if name.len() <= MAX_BYTES {
+        return Cow::Borrowed(name);
+    }
+    let mark = format!("~{}", &hex_lower(&md5::compute(name).0)[..8]);
+    let mut end = MAX_BYTES - mark.len();
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(name[..end].to_owned() + &mark)
 }
 
 /// Sanitize an entry path for use relative to the dump root. Entry
@@ -1052,14 +1117,15 @@ fn exception_dest(exceptions_dir: &std::path::Path, rel: &str) -> PathBuf {
 /// path (`PathBuf::join("C:\\…")` REPLACES the dump root entirely), so
 /// both are neutralized there too. On Unix they are ordinary filename
 /// bytes and are left alone to keep dump fidelity for real archive
-/// paths like `Category:Foo`.
+/// paths like `Category:Foo`. Names that are too long are shortened.
 fn safe_path(p: &str) -> String {
     let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
-    let out: Vec<&str> = p
+    let out: Vec<Cow<str>> = p
         .split(is_sep)
         .filter(|seg| {
             !seg.is_empty() && *seg != "." && *seg != ".." && !(cfg!(windows) && seg.contains(':'))
         })
+        .map(fit_name)
         .collect();
     if out.is_empty() {
         // A path made entirely of traversal segments still needs a

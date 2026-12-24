@@ -144,83 +144,41 @@ impl Cluster {
     /// only an upper bound, so use the offset table's final value to determine
     /// how much uncompressed payload to retain.
     pub(crate) fn read(
-        mut input: impl Read,
+        input: impl Read,
         len: u64,
         limits: Option<ClusterReadLimits>,
     ) -> Result<Self> {
-        if let Some(policy) = limits {
-            if len > policy.max_stored_bytes {
-                return Err(Error::Decompression(
-                    "stored cluster exceeds byte limit".into(),
-                ));
-            }
-            if !(10..=31).contains(&policy.zstd_window_log) || policy.xz_memory_bytes == 0 {
-                return Err(Error::Decompression("invalid decoder memory limits".into()));
-            }
-        }
-        let mut info = [0];
-        input.read_exact(&mut info)?;
-        let info = info[0];
-        let extended = info & EXTENDED_FLAG != 0;
-        let limit = if extended {
-            MAX_EXTENDED_CLUSTER_BYTES
-        } else {
-            MAX_STANDARD_CLUSTER_BYTES
-        };
-        let limit = addressable_limit(limits.map_or(limit, |p| limit.min(p.max_decoded_bytes)));
-        let body_len = len.checked_sub(1).ok_or(Error::Truncated(0))?;
-        let id = info & 0x0f;
-        if matches!(id, COMPRESSION_NONE | COMPRESSION_NONE_LEGACY) {
-            let width = if extended { 8 } else { 4 };
-            let mut head = [0u8; 8];
-            input.read_exact(&mut head[..width])?;
-            let first = read_off(&head, 0, extended)?;
-            let offsets = RawOffsets::from_first(width as u64, first, body_len)?;
-            if first > limit {
-                return Err(Error::Truncated(first));
-            }
-            let mut payload = head[..width].to_vec();
-            read_exact_append(&mut input, first - width as u64, &mut payload)?;
-            let last = offsets.validate(&mut &payload[..])?;
-            if last > limit {
-                return Err(Error::Truncated(last));
-            }
-            read_exact_append(&mut input, last - first, &mut payload)?;
-            return Ok(Self {
-                payload: wrap_payload(payload),
-                extended,
-                blob_count: offsets.count,
-                compression: Compression::None,
-            });
-        }
-        let (payload, compression) = match id {
-            COMPRESSION_XZ => {
-                let (payload, _) = crate::codec_xz::decode(
-                    BufReader::new(input.take(body_len)),
-                    body_len,
-                    limit,
-                    limits.map(|p| p.xz_memory_bytes),
-                )?;
-                (payload, Compression::Xz)
-            }
-            COMPRESSION_ZSTD => (
-                crate::codec_zstd::region(
-                    input,
-                    body_len,
-                    limit,
-                    limits.map(|p| p.zstd_window_log),
-                )?,
-                Compression::Zstd,
-            ),
-            other => return Err(Error::UnsupportedCompression(other)),
-        };
-        let blob_count = validate_offsets(&payload, extended)?;
+        let decoded = Decoded::read(input, len, limits, Extent::Whole)?;
         Ok(Self {
-            payload: wrap_payload(payload),
-            extended,
-            blob_count,
-            compression,
+            blob_count: validate_offsets(&decoded.payload, decoded.extended)?,
+            payload: wrap_payload(decoded.payload),
+            extended: decoded.extended,
+            compression: decoded.compression,
         })
+    }
+
+    /// The size of every blob of an on-disk region, from its offset table.
+    /// Blob data is not read, and so not verified, as far as the compression
+    /// allows.
+    pub(crate) fn read_blob_sizes(
+        input: impl Read,
+        len: u64,
+        limits: Option<ClusterReadLimits>,
+    ) -> Result<Vec<u64>> {
+        let decoded = Decoded::read(input, len, limits, Extent::Offsets)?;
+        let (table, extended) = (&decoded.payload[..], decoded.extended);
+        let width = if extended { 8 } else { 4 };
+        let mut previous = read_off(table, 0, extended)?;
+        let count = RawOffsets::from_first(width as u64, previous, table.len() as u64)?.count;
+        (1..=count as usize)
+            .map(|i| {
+                let next = read_off(table, i * width, extended)?;
+                if next < previous || next > decoded.end {
+                    return Err(Error::Truncated(next));
+                }
+                Ok(next - std::mem::replace(&mut previous, next))
+            })
+            .collect()
     }
 
     pub fn compression(&self) -> Compression {
@@ -268,6 +226,116 @@ impl Cluster {
         }
         let (start, end) = (start as usize, end as usize);
         Ok(start..end)
+    }
+}
+
+/// How much of a cluster to decode.
+#[derive(Clone, Copy, PartialEq)]
+enum Extent {
+    Whole,
+    /// At least the offset table. XZ blocks may carry filters that apply to
+    /// a complete block, so XZ clusters are still decoded in full.
+    Offsets,
+}
+
+/// Decoded bytes of a cluster, before its offset table is interpreted.
+struct Decoded {
+    payload: Vec<u8>,
+    extended: bool,
+    compression: Compression,
+    /// Upper bound of the blob offsets.
+    end: u64,
+}
+
+impl Decoded {
+    fn read(
+        mut input: impl Read,
+        len: u64,
+        limits: Option<ClusterReadLimits>,
+        extent: Extent,
+    ) -> Result<Self> {
+        if let Some(policy) = limits {
+            if len > policy.max_stored_bytes {
+                return Err(Error::Decompression(
+                    "stored cluster exceeds byte limit".into(),
+                ));
+            }
+            if !(10..=31).contains(&policy.zstd_window_log) || policy.xz_memory_bytes == 0 {
+                return Err(Error::Decompression("invalid decoder memory limits".into()));
+            }
+        }
+        let mut info = [0];
+        input.read_exact(&mut info)?;
+        let info = info[0];
+        let extended = info & EXTENDED_FLAG != 0;
+        let limit = if extended {
+            MAX_EXTENDED_CLUSTER_BYTES
+        } else {
+            MAX_STANDARD_CLUSTER_BYTES
+        };
+        let limit = addressable_limit(limits.map_or(limit, |p| limit.min(p.max_decoded_bytes)));
+        let body_len = len.checked_sub(1).ok_or(Error::Truncated(0))?;
+        let id = info & 0x0f;
+        if matches!(id, COMPRESSION_NONE | COMPRESSION_NONE_LEGACY) {
+            let width = if extended { 8 } else { 4 };
+            let mut head = [0u8; 8];
+            input.read_exact(&mut head[..width])?;
+            let first = read_off(&head, 0, extended)?;
+            let offsets = RawOffsets::from_first(width as u64, first, body_len)?;
+            if first > limit {
+                return Err(Error::Truncated(first));
+            }
+            let mut payload = head[..width].to_vec();
+            read_exact_append(&mut input, first - width as u64, &mut payload)?;
+            let last = offsets.validate(&mut &payload[..])?;
+            if last > limit {
+                return Err(Error::Truncated(last));
+            }
+            if extent == Extent::Whole {
+                read_exact_append(&mut input, last - first, &mut payload)?;
+            }
+            return Ok(Self {
+                payload,
+                extended,
+                compression: Compression::None,
+                end: last,
+            });
+        }
+        let (payload, compression) = match id {
+            COMPRESSION_XZ => {
+                let (payload, _) = crate::codec_xz::decode(
+                    BufReader::new(input.take(body_len)),
+                    body_len,
+                    limit,
+                    limits.map(|p| p.xz_memory_bytes),
+                )?;
+                (payload, Compression::Xz)
+            }
+            COMPRESSION_ZSTD => (
+                crate::codec_zstd::region(
+                    input,
+                    body_len,
+                    limit,
+                    limits.map(|p| p.zstd_window_log),
+                    |out| {
+                        extent == Extent::Offsets
+                            && read_off(out, 0, extended).is_ok_and(|n| n <= out.len() as u64)
+                    },
+                )?,
+                Compression::Zstd,
+            ),
+            other => return Err(Error::UnsupportedCompression(other)),
+        };
+        let end = match extent {
+            Extent::Whole => payload.len() as u64,
+            Extent::Offsets => limit,
+        };
+        Ok(Self {
+            payload,
+            extended,
+            compression,
+            end,
+        })
     }
 }
 
@@ -571,6 +639,60 @@ mod tests {
         assert!(Cluster::parse(&bytes[..bytes.len() - 1]).is_err());
         bytes.push(0);
         assert!(Cluster::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn blob_sizes_come_from_the_start_of_a_cluster() {
+        use std::io::Write;
+        // Incompressible, so that the payload spans many compressed blocks.
+        let mut state = 1u32;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .take(600_000)
+        .collect();
+        let blobs: [&[u8]; 4] = [b"", &noise, b"tail", b""];
+        let sizes = |raw: &[u8]| Cluster::read_blob_sizes(raw, raw.len() as u64, None);
+        for extended in [false, true] {
+            let raw = build_uncompressed_cluster(&blobs, extended);
+            let info = raw[0] & EXTENDED_FLAG;
+            let mut zstd = vec![info | COMPRESSION_ZSTD];
+            zstd.extend(zstd::stream::encode_all(&raw[1..], 3).unwrap());
+            let mut encoder = xz2::write::XzEncoder::new(vec![info | COMPRESSION_XZ], 1);
+            encoder.write_all(&raw[1..]).unwrap();
+            let xz = encoder.finish().unwrap();
+            for cluster in [&raw, &zstd, &xz] {
+                assert_eq!(sizes(cluster).unwrap(), [0, 600_000, 4, 0]);
+            }
+            // Only the beginning of these two is decoded.
+            for cluster in [&raw, &zstd] {
+                let len = cluster.len() as u64;
+                let start = &cluster[..200_000];
+                assert_eq!(
+                    Cluster::read_blob_sizes(start, len, None).unwrap(),
+                    [0, 600_000, 4, 0]
+                );
+                assert!(Cluster::read(start, len, None).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn blob_sizes_reject_invalid_offset_tables() {
+        for offsets in [[12u32, 11, 12], [12, 13, 12], [10, 12, 12], [400, 400, 400]] {
+            let mut table: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+            table.push(b'x');
+            let mut raw = vec![COMPRESSION_NONE];
+            raw.extend(&table);
+            let mut zstd = vec![COMPRESSION_ZSTD];
+            zstd.extend(zstd::stream::encode_all(&table[..], 3).unwrap());
+            for cluster in [raw, zstd] {
+                let len = cluster.len() as u64;
+                let result = Cluster::read_blob_sizes(&cluster[..], len, None);
+                assert!(result.is_err(), "{offsets:?}: {result:?}");
+            }
+        }
     }
 
     #[test]

@@ -353,6 +353,12 @@ fn zimru_reader_round_trips_every_compression() {
         assert_eq!(a.get_text("b").unwrap(), "beta");
         assert_eq!(a.get_text("c").unwrap(), "gamma");
         assert!(a.check().unwrap());
+        for path in ["a", "b", "c"] {
+            let item = a.get_item(path).unwrap();
+            let sizes = a.cluster_blob_sizes(item.cluster_index()).unwrap();
+            assert_eq!(sizes[item.blob_index() as usize], item.size().unwrap());
+        }
+        assert!(a.cluster_blob_sizes(a.cluster_count()).is_err());
 
         let _ = std::fs::remove_file(&out);
     }

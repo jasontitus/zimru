@@ -1638,6 +1638,21 @@ impl Archive {
         self.read_cluster(idx, Some(limits))
     }
 
+    /// The size of every blob in cluster `idx`, in blob order, without using
+    /// the cluster cache. Only the start of the cluster is read and decoded,
+    /// except with XZ compression. For listing the sizes of many items this is
+    /// far cheaper than [`Item::size`], but it does not show that the blobs
+    /// themselves can be read.
+    pub fn cluster_blob_sizes(&self, idx: u32) -> Result<Vec<u64>> {
+        let range = self.cluster_byte_range(idx)?;
+        let len = range.end - range.start;
+        Cluster::read_blob_sizes(
+            self.core.storage.reader(range),
+            len,
+            self.core.cluster_limits,
+        )
+    }
+
     fn read_cluster(&self, idx: u32, limits: Option<crate::ClusterReadLimits>) -> Result<Cluster> {
         let range = self.cluster_byte_range(idx)?;
         let len = range.end - range.start;
